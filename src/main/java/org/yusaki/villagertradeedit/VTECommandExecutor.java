@@ -403,9 +403,10 @@ public class VTECommandExecutor implements CommandExecutor, TabCompleter {
         headerPh.put("0", String.valueOf(page));
         headerPh.put("1", String.valueOf(pages));
         String header = wrapper.getMessage("listHeader", headerPh);
-        sendPrefixed(player, LegacyComponentSerializer.legacyAmpersand().deserialize(header));
+        // YskLib returns messages with & codes already turned into § codes
+        LegacyComponentSerializer legacy = LegacyComponentSerializer.legacySection();
+        sendPrefixed(player, legacy.deserialize(header));
 
-        LegacyComponentSerializer legacy = LegacyComponentSerializer.legacyAmpersand();
         int start = (page - 1) * perPage;
         int end = Math.min(start + perPage, total);
         for (int i = start; i < end; i++) {
