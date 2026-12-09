@@ -49,6 +49,25 @@ public record TradeLimit(int limit, long intervalMillis, boolean global) {
         return millis == 0 ? "never" : "every " + formatDuration(millis);
     }
 
+    /** Time left as its two largest units, rounded up to the second: {@code 4m 12s}, {@code 1d 3h}. */
+    public static String formatCountdown(long millis) {
+        long seconds = Math.max(1, (millis + 999) / 1000);
+        long[] unitSeconds = {86_400, 3_600, 60, 1};
+        StringBuilder out = new StringBuilder();
+        int shown = 0;
+        for (int i = 0; i < unitSeconds.length && shown < 2; i++) {
+            long n = seconds / unitSeconds[i];
+            if (n == 0 && shown == 0) continue;
+            seconds %= unitSeconds[i];
+            if (n > 0) {
+                if (!out.isEmpty()) out.append(' ');
+                out.append(n).append(UNITS.charAt(i));
+            }
+            shown++;
+        }
+        return out.toString();
+    }
+
     private static String formatDuration(long millis) {
         for (int i = 0; i < UNIT_MILLIS.length; i++) {
             if (millis % UNIT_MILLIS[i] == 0) return millis / UNIT_MILLIS[i] + String.valueOf(UNITS.charAt(i));

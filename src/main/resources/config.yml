@@ -2,7 +2,7 @@
 # Debug level (0-3): 0 = Severe only, 1 = Warn and above, 2 = Info and above, 3 = Debug and above
 debug: 1
 # Version number of the application do not change this
-version: 4.2
+version: 4.3
 
 # Mute the villager "hmm" / trade ambient sounds on managed villagers
 mute-villager-sound: false
@@ -60,3 +60,11 @@ messages:
   enterRestockPrompt: "&eType how often it restocks, like 30m, 1h or 2d, or 'never'. Type 'cancel' to go back:"
   invalidInput: "&c{0}. Try again, or type 'cancel'."
   tradeSoldOut: "&cThis trade is sold out. Check back after it restocks."
+  # Stock text on limited trades in the trade window (advanced mode). {left}, {max} and {time} are filled in;
+  # leave a message empty ("") to hide that line.
+  stockLeft: "&e{left} of {max} left"
+  stockSoldOut: "&cSold out"
+  stockRestocksIn: "&7Restocks in {time}"
+  stockRestocksAfterFirstBuy: "&7Restocks {time} after the first buy"
+  stockNoRestock: "&7Doesn't restock"
+  stockShared: "&8Shared by all players"
