@@ -9,6 +9,9 @@ import org.yusaki.lib.config.ConfigMigration;
 import org.yusaki.lib.config.ConfigUpdateOptions;
 import org.yusaki.lib.modules.CommandAliasManager;
 
+import java.io.File;
+import java.io.IOException;
+
 
 public final class VillagerTradeEdit extends JavaPlugin {
 
@@ -19,6 +22,8 @@ public final class VillagerTradeEdit extends JavaPlugin {
     private NamespacedKey forceSpawnKey;
     private NamespacedKey vteIdKey;
     private VillagerRegistry villagerRegistry;
+    private TradeStock tradeStock;
+    private File tradeStockFile;
 
     @Override
     public void onEnable() {
@@ -33,6 +38,12 @@ public final class VillagerTradeEdit extends JavaPlugin {
         villagerRegistry = new VillagerRegistry(this, foliaLib);
         villagerRegistry.load();
         villagerRegistry.startAutoSave();
+        tradeStock = new TradeStock(System::currentTimeMillis);
+        tradeStockFile = new File(getDataFolder(), "stock.yml");
+        tradeStock.load(tradeStockFile);
+        foliaLib.getScheduler().runTimerAsync(t -> {
+            if (tradeStock.isDirty()) saveTradeStock();
+        }, 600L, 600L);
         getLogger().info("VillagerTradeEdit enabled!");
         villagerEditListener = new VillagerEditListener();
         getServer().getPluginManager().registerEvents(villagerEditListener, this);
@@ -86,7 +97,18 @@ public final class VillagerTradeEdit extends JavaPlugin {
         if (villagerRegistry != null) {
             villagerRegistry.save();
         }
+        if (tradeStock != null) {
+            saveTradeStock();
+        }
         getLogger().info("VillagerTradeEdit disabled!");
+    }
+
+    private void saveTradeStock() {
+        try {
+            tradeStock.save(tradeStockFile);
+        } catch (IOException e) {
+            getLogger().severe("Failed to save stock.yml: " + e.getMessage());
+        }
     }
 
     /**
@@ -128,6 +150,10 @@ public final class VillagerTradeEdit extends JavaPlugin {
 
     public FoliaLib getFoliaLib() {
         return foliaLib;
+    }
+
+    public TradeStock getTradeStock() {
+        return tradeStock;
     }
 
     public NamespacedKey getForceSpawnKey() {

@@ -16,6 +16,7 @@ For 1.21.x servers, use VillagerTradeEdit 1.4.10 instead (see the `mc-1.21` bran
 - Configure per-villager trade permissions, professions, names (MiniMessage or legacy colors), and paginated trade recipes.
 - Neutralizes Hero of the Village, reputation, and demand discounts only on managed villagers while preserving vanilla behavior for others.
 - Automatically saves trade changes on inventory close and rehydrates villagers as chunks load.
+- Limit any trade to N uses per interval, counted per player (`local`) or shared by everyone (`global`); sold-out trades restock automatically.
 - Built with FoliaLib to keep every villager interaction region-thread safe.
 
 ## Requirements
@@ -40,6 +41,7 @@ For 1.21.x servers, use VillagerTradeEdit 1.4.10 instead (see the `mc-1.21` bran
 - `/vte reload` – Reloads the plugin configuration.
 - Right-click a managed villager – Opens your personal trading menu respecting any per-villager permission.
 - Shift-right-click a managed villager – Opens the trade editor GUI.
+- Click the clock/dye under a trade column in the editor – Sets that trade's limit in chat, e.g. `5 1h local`, `3 30m global`, `1` (never restocks) or `off`. Changing a villager's trades or limits resets its stock counters.
 
 ### Permissions
 - `villagertradeedit.command` – Required for any `/vte` subcommand.

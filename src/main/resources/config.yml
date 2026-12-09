@@ -2,7 +2,7 @@
 # Debug level (0-3): 0 = Severe only, 1 = Warn and above, 2 = Info and above, 3 = Debug and above
 debug: 1
 # Version number of the application do not change this
-version: 4.1
+version: 4.2
 
 # Mute the villager "hmm" / trade ambient sounds on managed villagers
 mute-villager-sound: false
@@ -52,3 +52,9 @@ messages:
   listEntry: "&e#{0} &f{1} &7- {2} ({3}, {4}, {5})"
   listFooter: "&7Page {0}/{1} - {2} total"
   listEmpty: "&7No managed villagers."
+  enterLimitPrompt: "&eEnter a limit like '5 1h local' or '3 30m global' (units s/m/h/d; no interval = never restocks), 'off' to clear, 'cancel' to abort:"
+  invalidLimit: "&cInvalid limit: {0}"
+  limitSet: "&aTrade limit set to {0}"
+  limitCleared: "&aTrade limit cleared."
+  limitCancelled: "&7Limit change cancelled."
+  tradeSoldOut: "&cThis trade is sold out. Check back after it restocks."
