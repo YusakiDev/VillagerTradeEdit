@@ -1201,9 +1201,13 @@ public class VillagerEditListener implements Listener {
             return;
         }
         int used = tradeStock.used(session.villager(), index, buyer, limit);
-        // Vanilla adds one use to this offer after the event; start from the stock's count so a restock
-        // that happened while the window was open isn't counted on top of the old uses
-        event.getTrade().setUses(used - 1);
+        if (event.getTrade().getUses() != used - 1) {
+            // A restock happened while the window was open. Vanilla adds one use after the event, so start it
+            // from the stock's count; the client counts the use itself, so reopen once the trade is done.
+            event.getTrade().setUses(used - 1);
+            Merchant merchant = event.getMerchant();
+            foliaLib.getScheduler().runAtEntity(event.getPlayer(), task -> reopenMerchant(merchant, session, () -> { }));
+        }
         if (used >= limit.limit()) {
             scheduleRestockRefresh(event.getMerchant(), session, index);
             if (limit.global()) refreshSoldOut(session.villager(), index, event.getMerchant());
