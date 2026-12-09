@@ -72,6 +72,25 @@ class TradeStockTest {
     }
 
     @Test
+    void reportsWhenAWindowRestocks() {
+        TradeLimit hourly = new TradeLimit(2, HOUR, false);
+        assertEquals(0L, stock.restockAt(villager, 0, alice, hourly)); // nothing bought yet
+
+        long firstPurchase = now.get();
+        stock.tryPurchase(villager, 0, alice, hourly);
+        now.addAndGet(HOUR / 2);
+        stock.tryPurchase(villager, 0, alice, hourly);
+        assertEquals(firstPurchase + HOUR, stock.restockAt(villager, 0, alice, hourly));
+
+        now.set(firstPurchase + HOUR);
+        assertEquals(0L, stock.restockAt(villager, 0, alice, hourly));
+
+        TradeLimit lifetime = new TradeLimit(1, 0L, true);
+        stock.tryPurchase(villager, 1, bob, lifetime);
+        assertEquals(0L, stock.restockAt(villager, 1, alice, lifetime));
+    }
+
+    @Test
     void clearingAVillagerResetsOnlyItsCounters() {
         TradeLimit limit = new TradeLimit(1, 0L, true);
         UUID other = UUID.randomUUID();
