@@ -51,6 +51,7 @@ import java.lang.reflect.Method;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.concurrent.TimeUnit;
 import java.util.*;
 
 /**
@@ -105,7 +106,8 @@ public class VillagerEditListener implements Listener {
     // Open per-player merchants that carry limited trades; Paper hands back the same Merchant instance
     private final Map<Merchant, MerchantSession> merchantSessions = new ConcurrentHashMap<>();
 
-    private record MerchantSession(UUID villager, List<TradeLimit> limits, Player player) { }
+    // restockTimers: trade indexes with a pending restock refresh, so one window never gets two
+    private record MerchantSession(UUID villager, List<TradeLimit> limits, Player player, Set<Integer> restockTimers) { }
 
     // Limit menu opened from the editor's limit row; edits one trade's limit in the editor buffer
     private static final int LIMIT_MENU_PREVIEW = 4;
@@ -726,14 +728,16 @@ public class VillagerEditListener implements Listener {
             List<TradeLimit> limits = advancedMode() ? readLimits(villager) : List.of();
             List<MerchantRecipe> villagerRecipes = villager.getRecipes();
             List<MerchantRecipe> recipes = new ArrayList<>();
+            List<Integer> soldOut = new ArrayList<>();
             for (int i = 0; i < villagerRecipes.size(); i++) {
                 MerchantRecipe r = villagerRecipes.get(i);
                 TradeLimit limit = i < limits.size() ? limits.get(i) : null;
+                int used = limit == null ? 0 : tradeStock.used(villager.getUniqueId(), i, player.getUniqueId(), limit);
+                if (limit != null && used >= limit.limit()) soldOut.add(i);
                 // A limited copy shows vanilla's sold-out state once uses reach maxUses
                 MerchantRecipe copy = limit == null
                         ? new MerchantRecipe(cloneOrAir(r.getResult()), r.getMaxUses())
-                        : new MerchantRecipe(cloneOrAir(r.getResult()),
-                                tradeStock.used(villager.getUniqueId(), i, player.getUniqueId(), limit), limit.limit(), false);
+                        : new MerchantRecipe(cloneOrAir(r.getResult()), used, limit.limit(), false);
                 for (ItemStack ing : r.getIngredients()) {
                     if (ing != null && ing.getType() != Material.AIR) {
                         copy.addIngredient(cloneOrAir(ing));
@@ -747,7 +751,9 @@ public class VillagerEditListener implements Listener {
             Merchant merchant = name != null ? Bukkit.createMerchant(name) : Bukkit.createMerchant();
             merchant.setRecipes(recipes);
             if (limits.stream().anyMatch(Objects::nonNull)) {
-                merchantSessions.put(merchant, new MerchantSession(villager.getUniqueId(), limits, player));
+                MerchantSession session = new MerchantSession(villager.getUniqueId(), limits, player, ConcurrentHashMap.newKeySet());
+                merchantSessions.put(merchant, session);
+                for (int i : soldOut) scheduleRestockRefresh(merchant, session, i);
             }
 
             foliaLib.getScheduler().runAtEntity(player, ptask -> {
@@ -1182,40 +1188,64 @@ public class VillagerEditListener implements Listener {
         TradeLimit limit = index < session.limits().size() ? session.limits().get(index) : null;
         if (limit == null) return;
         // Global stock may have been bought out by another player since this window opened
-        if (!tradeStock.tryPurchase(session.villager(), index, event.getPlayer().getUniqueId(), limit)) {
+        UUID buyer = event.getPlayer().getUniqueId();
+        if (!tradeStock.tryPurchase(session.villager(), index, buyer, limit)) {
             // Paper resends this merchant's offers on cancel; marking it used up makes that show the sold-out state
             event.getTrade().setUses(event.getTrade().getMaxUses());
             event.setCancelled(true);
             wrapper.sendMessage(event.getPlayer(), "tradeSoldOut");
+            scheduleRestockRefresh(event.getMerchant(), session, index);
             return;
         }
-        if (limit.global() && tradeStock.used(session.villager(), index, null, limit) >= limit.limit()) {
-            refreshSoldOut(session.villager(), index, event.getMerchant());
+        if (tradeStock.used(session.villager(), index, buyer, limit) >= limit.limit()) {
+            scheduleRestockRefresh(event.getMerchant(), session, index);
+            if (limit.global()) refreshSoldOut(session.villager(), index, event.getMerchant());
         }
     }
 
-    /**
-     * Shows a just-emptied global trade as sold out in other players' open windows. Paper has no API
-     * to resend offers to an open merchant, so the window is reopened; its trade selection resets.
-     */
+    /** Shows a just-emptied global trade as sold out in other players' open windows. */
     private void refreshSoldOut(UUID villager, int index, Merchant buyerMerchant) {
         for (Map.Entry<Merchant, MerchantSession> entry : merchantSessions.entrySet()) {
             Merchant merchant = entry.getKey();
             MerchantSession session = entry.getValue();
             if (merchant == buyerMerchant || !session.villager().equals(villager)) continue;
-            Player viewer = session.player();
-            foliaLib.getScheduler().runAtEntity(viewer, task -> {
-                if (!(viewer.getOpenInventory().getTopInventory() instanceof MerchantInventory open)
-                        || open.getMerchant() != merchant) {
-                    return;
-                }
+            foliaLib.getScheduler().runAtEntity(session.player(), task -> {
                 MerchantRecipe recipe = merchant.getRecipe(index);
-                recipe.setUses(recipe.getMaxUses());
-                viewer.openMerchant(merchant, true);
-                // Reopening fires a close that drops the session; restore it for the new window
-                merchantSessions.put(merchant, session);
+                reopenMerchant(merchant, session, () -> recipe.setUses(recipe.getMaxUses()));
+                scheduleRestockRefresh(merchant, session, index);
             });
         }
+    }
+
+    /** Makes a sold-out trade buyable again in an open window once its stock restocks. */
+    private void scheduleRestockRefresh(Merchant merchant, MerchantSession session, int index) {
+        TradeLimit limit = session.limits().get(index);
+        Player viewer = session.player();
+        long restockAt = tradeStock.restockAt(session.villager(), index, viewer.getUniqueId(), limit);
+        if (restockAt == 0 || !session.restockTimers().add(index)) return;
+        long delay = Math.max(0, restockAt - System.currentTimeMillis()) + 50;
+        foliaLib.getScheduler().runAtEntityLater(viewer, () -> {
+            session.restockTimers().remove(index);
+            reopenMerchant(merchant, session, () -> merchant.getRecipe(index)
+                    .setUses(tradeStock.used(session.villager(), index, viewer.getUniqueId(), limit)));
+        }, delay, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Applies {@code change} to a player's open trade window and reopens it so the client sees it.
+     * Paper has no API to resend offers to an open merchant; reopening resets the trade selection.
+     * Must run on the viewer's thread; does nothing once the window is closed.
+     */
+    private void reopenMerchant(Merchant merchant, MerchantSession session, Runnable change) {
+        Player viewer = session.player();
+        if (!(viewer.getOpenInventory().getTopInventory() instanceof MerchantInventory open)
+                || open.getMerchant() != merchant) {
+            return;
+        }
+        change.run();
+        viewer.openMerchant(merchant, true);
+        // Reopening fires a close that drops the session; restore it for the new window
+        merchantSessions.put(merchant, session);
     }
 
     private void handleDeleteVillager(Villager villager, Player player, Inventory inv) {

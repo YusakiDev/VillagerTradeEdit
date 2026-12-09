@@ -55,6 +55,12 @@ public final class TradeStock {
         return e == null || e.restocked(clock.getAsLong()) ? 0 : e.uses;
     }
 
+    /** Epoch millis when the current window restocks; 0 when nothing is counted or it never restocks. */
+    public long restockAt(UUID villager, int index, UUID player, TradeLimit limit) {
+        Entry e = entries.get(key(villager, index, player, limit));
+        return e == null || e.restocked(clock.getAsLong()) ? 0 : e.restockAt;
+    }
+
     /** Records one purchase; false when the trade is sold out for this buyer. */
     public boolean tryPurchase(UUID villager, int index, UUID player, TradeLimit limit) {
         long now = clock.getAsLong();
