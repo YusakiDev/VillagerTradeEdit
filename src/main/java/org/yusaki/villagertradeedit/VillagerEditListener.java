@@ -1226,8 +1226,14 @@ public class VillagerEditListener implements Listener {
         long delay = Math.max(0, restockAt - System.currentTimeMillis()) + 50;
         foliaLib.getScheduler().runAtEntityLater(viewer, () -> {
             session.restockTimers().remove(index);
-            reopenMerchant(merchant, session, () -> merchant.getRecipe(index)
-                    .setUses(tradeStock.used(session.villager(), index, viewer.getUniqueId(), limit)));
+            if (merchantSessions.get(merchant) != session) return; // window closed
+            int used = tradeStock.used(session.villager(), index, viewer.getUniqueId(), limit);
+            if (used >= limit.limit()) {
+                // Ticks can run ahead of the wall clock, and shared stock may be bought again; wait for the next restock
+                scheduleRestockRefresh(merchant, session, index);
+                return;
+            }
+            reopenMerchant(merchant, session, () -> merchant.getRecipe(index).setUses(used));
         }, delay, TimeUnit.MILLISECONDS);
     }
 
