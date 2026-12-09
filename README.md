@@ -50,7 +50,7 @@ For 1.21.x servers, use VillagerTradeEdit 1.4.10 instead (see the `mc-1.21` bran
 - `villagertradeedit.open` – Allows opening the editor via shift-right-click.
 
 ### Placeholders
-With [PlaceholderAPI](https://placeholderapi.com) installed and advanced mode on, for holograms, scoreboards and signs:
+With [PlaceholderAPI](https://placeholderapi.com) 2.12.3 or newer installed (older versions don't load on 26.x) and advanced mode on, for holograms, scoreboards and signs:
 - `%vte_stock_<id>_<trade>%` – Uses left, like `1/2`.
 - `%vte_restock_<id>_<trade>%` – Time until it restocks, like `4m 12s`; `ready` when nothing is used up; `never` when it doesn't restock.
 
