@@ -5,6 +5,7 @@ import com.tcoded.folialib.FoliaLib;
 import com.tcoded.folialib.wrapper.task.WrappedTask;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextDecoration;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
@@ -32,6 +33,7 @@ import org.bukkit.event.inventory.InventoryOpenEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.world.ChunkLoadEvent;
 import org.bukkit.event.world.EntitiesLoadEvent;
 import org.bukkit.inventory.*;
@@ -108,9 +110,13 @@ public class VillagerEditListener implements Listener {
     private final Map<Merchant, MerchantSession> merchantSessions = new ConcurrentHashMap<>();
 
     // restockTimers: pending restock refresh per trade index, cancelled when the window really closes
-    private record MerchantSession(UUID villager, List<TradeLimit> limits, Player player, Map<Integer, WrappedTask> restockTimers) { }
+    // base: the villager's own recipes when the window opened, so a limited copy can be rebuilt with fresh stock text
+    private record MerchantSession(UUID villager, List<TradeLimit> limits, List<MerchantRecipe> base, Player player,
+                                   Map<Integer, WrappedTask> restockTimers) { }
     // Merchants being reopened by the plugin; their close must keep the session and its timers
     private final Set<Merchant> reopeningMerchants = ConcurrentHashMap.newKeySet();
+    // Windows with a post-purchase refresh already queued for the next tick
+    private final Set<Merchant> refreshingAfterPurchase = ConcurrentHashMap.newKeySet();
 
     // Limit menu opened from the editor's limit row; edits one trade's limit in the editor buffer
     private static final int LIMIT_MENU_PREVIEW = 4;
@@ -152,6 +158,8 @@ public class VillagerEditListener implements Listener {
     private final NamespacedKey FORCE_SPAWN_KEY;
     private final org.bukkit.NamespacedKey VTE_ID_KEY;
     private final NamespacedKey LIMITS_KEY;
+    // On a trade window's result item: how many stock lines were appended to its lore, so a bought copy can drop them
+    private final NamespacedKey DISPLAY_LINES_KEY;
     // Mirror of each villager's limits so placeholders, which run on any thread, never touch the entity
     private final Map<UUID, List<TradeLimit>> limitCache = new ConcurrentHashMap<>();
     private final VillagerRegistry registry;
@@ -174,6 +182,7 @@ public class VillagerEditListener implements Listener {
         VTE_ID_KEY = plugin.getVteIdKey();
         registry = plugin.getVillagerRegistry();
         LIMITS_KEY = new NamespacedKey(plugin, "trade_limits");
+        DISPLAY_LINES_KEY = new NamespacedKey(plugin, "display_lines");
         tradeStock = plugin.getTradeStock();
     }
 
@@ -755,10 +764,11 @@ public class VillagerEditListener implements Listener {
                 TradeLimit limit = i < limits.size() ? limits.get(i) : null;
                 int used = limit == null ? 0 : tradeStock.used(villager.getUniqueId(), i, player.getUniqueId(), limit);
                 if (limit != null && used >= limit.limit()) soldOut.add(i);
-                // A limited copy shows vanilla's sold-out state once uses reach maxUses
-                MerchantRecipe copy = limit == null
-                        ? new MerchantRecipe(cloneOrAir(r.getResult()), r.getMaxUses())
-                        : new MerchantRecipe(cloneOrAir(r.getResult()), used, limit.limit(), false);
+                if (limit != null) {
+                    recipes.add(limitedCopy(r, limit, used, tradeStock.restockAt(villager.getUniqueId(), i, player.getUniqueId(), limit)));
+                    continue;
+                }
+                MerchantRecipe copy = new MerchantRecipe(cloneOrAir(r.getResult()), r.getMaxUses());
                 for (ItemStack ing : r.getIngredients()) {
                     if (ing != null && ing.getType() != Material.AIR) {
                         copy.addIngredient(cloneOrAir(ing));
@@ -772,7 +782,7 @@ public class VillagerEditListener implements Listener {
             Merchant merchant = name != null ? Bukkit.createMerchant(name) : Bukkit.createMerchant();
             merchant.setRecipes(recipes);
             if (limits.stream().anyMatch(Objects::nonNull)) {
-                MerchantSession session = new MerchantSession(villager.getUniqueId(), limits, player, new ConcurrentHashMap<>());
+                MerchantSession session = new MerchantSession(villager.getUniqueId(), limits, villagerRecipes, player, new ConcurrentHashMap<>());
                 merchantSessions.put(merchant, session);
                 for (int i : soldOut) scheduleRestockRefresh(merchant, session, i);
             }
@@ -1219,17 +1229,127 @@ public class VillagerEditListener implements Listener {
             return;
         }
         int used = tradeStock.used(session.villager(), index, buyer, limit);
-        if (event.getTrade().getUses() != used - 1) {
-            // A restock happened while the window was open. Vanilla adds one use after the event, so start it
-            // from the stock's count; the client counts the use itself, so reopen once the trade is done.
-            event.getTrade().setUses(used - 1);
-            Merchant merchant = event.getMerchant();
-            foliaLib.getScheduler().runAtEntity(event.getPlayer(), task -> reopenMerchant(merchant, session, () -> { }));
-        }
+        // Vanilla adds one use after the event; start from the stock's count in case it restocked while the window was open
+        if (event.getTrade().getUses() != used - 1) event.getTrade().setUses(used - 1);
         if (used >= limit.limit()) {
             scheduleRestockRefresh(event.getMerchant(), session, index);
             if (limit.global()) refreshSoldOut(session.villager(), index, event.getMerchant());
         }
+        refreshAfterPurchase(event.getMerchant(), session);
+    }
+
+    /**
+     * Once the click that bought is done, reopens the buyer's window so each limited trade's text shows the
+     * new stock (the client also counts uses itself, so this keeps it in step), then cleans the bought items.
+     * A shift-click buys several times in one tick; this runs once for all of them.
+     */
+    private void refreshAfterPurchase(Merchant merchant, MerchantSession session) {
+        if (!refreshingAfterPurchase.add(merchant)) return;
+        Player player = session.player();
+        foliaLib.getScheduler().runAtEntity(player, task -> {
+            refreshingAfterPurchase.remove(merchant);
+            reopenMerchant(merchant, session, () -> {
+                for (int i = 0; i < session.limits().size(); i++) {
+                    if (session.limits().get(i) != null) refreshOffer(merchant, session, i);
+                }
+            });
+            stripDisplayLore(player);
+        });
+    }
+
+    /**
+     * The per-player copy of a limited trade. Its result shows the stock in its lore; vanilla shows the
+     * sold-out mark once uses reach maxUses.
+     */
+    private MerchantRecipe limitedCopy(MerchantRecipe base, TradeLimit limit, int used, long restockAt) {
+        ItemStack result = cloneOrAir(base.getResult());
+        ItemMeta meta = result.getItemMeta();
+        if (meta != null) {
+            List<Component> lore = meta.hasLore() ? new ArrayList<>(meta.lore()) : new ArrayList<>();
+            List<Component> stock = stockLore(limit, used, restockAt);
+            lore.addAll(stock);
+            meta.lore(lore);
+            meta.getPersistentDataContainer().set(DISPLAY_LINES_KEY, PersistentDataType.INTEGER, stock.size());
+            result.setItemMeta(meta);
+        }
+        MerchantRecipe copy = new MerchantRecipe(result, used, limit.limit(), false);
+        for (ItemStack ing : base.getIngredients()) {
+            if (ing != null && ing.getType() != Material.AIR) {
+                copy.addIngredient(cloneOrAir(ing));
+            }
+        }
+        neutralizeRecipeDiscounts(copy);
+        return copy;
+    }
+
+    private static List<Component> stockLore(TradeLimit limit, int used, long restockAt) {
+        int left = limit.limit() - used;
+        List<Component> lines = new ArrayList<>();
+        lines.add(left > 0
+                ? Component.text(left + " of " + limit.limit() + " left", NamedTextColor.YELLOW)
+                : Component.text("Sold out", NamedTextColor.RED));
+        String restock;
+        if (limit.intervalMillis() == 0) {
+            restock = "Doesn't restock";
+        } else if (restockAt == 0) {
+            restock = "Restocks " + TradeLimit.formatCountdown(limit.intervalMillis()) + " after the first buy";
+        } else {
+            restock = "Restocks in " + TradeLimit.formatCountdown(restockAt - System.currentTimeMillis());
+        }
+        lines.add(Component.text(restock, NamedTextColor.GRAY));
+        if (limit.global()) lines.add(Component.text("Shared by all players", NamedTextColor.DARK_GRAY));
+        lines.replaceAll(line -> line.decoration(TextDecoration.ITALIC, false));
+        return lines;
+    }
+
+    /** Rebuilds a limited trade in an open window from the current stock; only safe right before a reopen. */
+    private void refreshOffer(Merchant merchant, MerchantSession session, int index) {
+        TradeLimit limit = session.limits().get(index);
+        UUID viewer = session.player().getUniqueId();
+        merchant.setRecipe(index, limitedCopy(session.base().get(index), limit,
+                tradeStock.used(session.villager(), index, viewer, limit),
+                tradeStock.restockAt(session.villager(), index, viewer, limit)));
+    }
+
+    /** Takes the stock lines off items a player bought, then re-adds each so it stacks with matching items. */
+    private void stripDisplayLore(Player player) {
+        ItemStack cursor = player.getItemOnCursor();
+        if (hasDisplayLore(cursor)) player.setItemOnCursor(withoutDisplayLore(cursor));
+        PlayerInventory inv = player.getInventory();
+        if (hasDisplayLore(inv.getItemInOffHand())) inv.setItemInOffHand(withoutDisplayLore(inv.getItemInOffHand()));
+        ItemStack[] storage = inv.getStorageContents();
+        for (int slot = 0; slot < storage.length; slot++) {
+            if (!hasDisplayLore(storage[slot])) continue;
+            ItemStack clean = withoutDisplayLore(storage[slot]);
+            inv.setItem(slot, null);
+            Map<Integer, ItemStack> leftover = inv.addItem(clean);
+            if (!leftover.isEmpty()) inv.setItem(slot, leftover.values().iterator().next());
+        }
+    }
+
+    private boolean hasDisplayLore(ItemStack item) {
+        return item != null && item.hasItemMeta()
+                && item.getItemMeta().getPersistentDataContainer().has(DISPLAY_LINES_KEY, PersistentDataType.INTEGER);
+    }
+
+    private ItemStack withoutDisplayLore(ItemStack item) {
+        ItemStack clean = item.clone();
+        ItemMeta meta = clean.getItemMeta();
+        Integer added = meta.getPersistentDataContainer().get(DISPLAY_LINES_KEY, PersistentDataType.INTEGER);
+        meta.getPersistentDataContainer().remove(DISPLAY_LINES_KEY);
+        List<Component> lore = meta.lore();
+        if (lore != null && added != null) {
+            List<Component> kept = new ArrayList<>(lore.subList(0, Math.max(0, lore.size() - added)));
+            meta.lore(kept.isEmpty() ? null : kept);
+        }
+        clean.setItemMeta(meta);
+        return clean;
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onDropItem(PlayerDropItemEvent event) {
+        ItemStack dropped = event.getItemDrop().getItemStack();
+        if (hasDisplayLore(dropped)) event.getItemDrop().setItemStack(withoutDisplayLore(dropped));
     }
 
     /** Shows a just-emptied global trade as sold out in other players' open windows. */
@@ -1239,8 +1359,7 @@ public class VillagerEditListener implements Listener {
             MerchantSession session = entry.getValue();
             if (merchant == buyerMerchant || !session.villager().equals(villager)) continue;
             foliaLib.getScheduler().runAtEntity(session.player(), task -> {
-                MerchantRecipe recipe = merchant.getRecipe(index);
-                reopenMerchant(merchant, session, () -> recipe.setUses(recipe.getMaxUses()));
+                reopenMerchant(merchant, session, () -> refreshOffer(merchant, session, index));
                 scheduleRestockRefresh(merchant, session, index);
             });
         }
@@ -1262,7 +1381,7 @@ public class VillagerEditListener implements Listener {
                 scheduleRestockRefresh(merchant, session, index);
                 return;
             }
-            reopenMerchant(merchant, session, () -> merchant.getRecipe(index).setUses(used));
+            reopenMerchant(merchant, session, () -> refreshOffer(merchant, session, index));
         }, delay, TimeUnit.MILLISECONDS);
         session.restockTimers().put(index, timer);
     }
@@ -1844,7 +1963,10 @@ public class VillagerEditListener implements Listener {
         if (event.getPlayer() instanceof Player player && event.getInventory() instanceof MerchantInventory merchantInv) {
             if (!reopeningMerchants.contains(merchantInv.getMerchant())) {
                 MerchantSession closed = merchantSessions.remove(merchantInv.getMerchant());
-                if (closed != null) closed.restockTimers().values().forEach(WrappedTask::cancel);
+                if (closed != null) {
+                    closed.restockTimers().values().forEach(WrappedTask::cancel);
+                    foliaLib.getScheduler().runAtEntity(player, task -> stripDisplayLore(player));
+                }
             }
             UUID id = player.getUniqueId();
             PotionEffect prev = removedHotv.remove(id);
