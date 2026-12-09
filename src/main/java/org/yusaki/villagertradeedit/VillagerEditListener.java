@@ -743,21 +743,19 @@ public class VillagerEditListener implements Listener {
         if (inv == null) {
             inv = Bukkit.createInventory(null, 9 * (advancedMode() ? 5 : 4), Component.text("Villager Trade Edit"));
             pageMap.put(inv, 0);
-            // Initialize buffer with villager's current trades if not already done
-            if (!editBuffer.containsKey(villager)) {
-                final Inventory finalInv = inv;
-                foliaLib.getScheduler().runAtEntity(villager, task -> {
-                    editBuffer.put(villager, bufferFromVillager(villager));
+            // A buffer only lives while an editor is open; a leftover one may be stale, so always reload here
+            final Inventory finalInv = inv;
+            foliaLib.getScheduler().runAtEntity(villager, task -> {
+                editBuffer.put(villager, bufferFromVillager(villager));
 
-                    // Now render the page with the loaded trades — open must run on player's region thread (Folia/Canvas 26.1 enforces)
-                    foliaLib.getScheduler().runAtEntity(player, (task2) -> {
-                        renderPage(villager, finalInv, pageMap.getOrDefault(finalInv, 0));
-                        inventoryMap.put(finalInv, villager);
-                        player.openInventory(finalInv);
-                    });
+                // Now render the page with the loaded trades — open must run on player's region thread (Folia/Canvas 26.1 enforces)
+                foliaLib.getScheduler().runAtEntity(player, (task2) -> {
+                    renderPage(villager, finalInv, pageMap.getOrDefault(finalInv, 0));
+                    inventoryMap.put(finalInv, villager);
+                    player.openInventory(finalInv);
                 });
-                return;
-            }
+            });
+            return;
         }
         final Inventory finalInv2 = inv;
         foliaLib.getScheduler().runAtEntity(player, ptask -> {
@@ -867,6 +865,7 @@ public class VillagerEditListener implements Listener {
             tradeAlteredMap.put(inv, true);
             int currentPage = pageMap.getOrDefault(inv, 0);
             foliaLib.getScheduler().runNextTick((task) -> {
+                if (!inventoryMap.containsKey(inv)) return; // closed before this tick
                 syncVisiblePageToBuffer(villager, inv);
                 updatePageIndicator(inv, currentPage, computeTotalPages(villager));
             });
@@ -937,6 +936,7 @@ public class VillagerEditListener implements Listener {
         if (raw >= topSize) {
             int currentPage = pageMap.getOrDefault(inv, 0);
             foliaLib.getScheduler().runNextTick((task) -> {
+                if (!inventoryMap.containsKey(inv)) return; // closed before this tick
                 syncVisiblePageToBuffer(villager, inv);
                 updatePageIndicator(inv, currentPage, computeTotalPages(villager));
             });
