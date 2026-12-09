@@ -2,12 +2,14 @@ package org.yusaki.villagertradeedit;
 
 import com.destroystokyo.paper.event.entity.EntityPathfindEvent;
 import com.tcoded.folialib.FoliaLib;
+import com.tcoded.folialib.wrapper.task.WrappedTask;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import io.papermc.paper.event.player.AsyncChatEvent;
+import io.papermc.paper.event.player.PlayerPurchaseEvent;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -49,6 +51,8 @@ import java.io.IOException;
 import java.lang.reflect.Method;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.concurrent.TimeUnit;
 import java.util.*;
 
 /**
@@ -58,17 +62,31 @@ import java.util.*;
 public class VillagerEditListener implements Listener {
 
     // GUI Slot Layout Constants
-    // Layout: [Prev][Page][Next] [Prof][Type][Level][Name][Perm] [Del]
-    //          27    28    29     30    31    32     33    34     35
-    private static final int SLOT_PREV = 27;
-    private static final int SLOT_PAGE = 28;
-    private static final int SLOT_NEXT = 29;
-    private static final int SLOT_PROFESSION = 30;
-    private static final int SLOT_TYPE = 31;
-    private static final int SLOT_LEVEL = 32;
-    private static final int SLOT_NAME = 33;
-    private static final int SLOT_PERMISSION = 34;
-    private static final int SLOT_DELETE = 35;
+    // Rows 0-2: trade columns (ingredient 1, ingredient 2, result); advanced mode adds a limit button row.
+    // Last row: [Prev][Page][Next] [Prof][Type][Level][Name][Perm] [Del]
+    // SLOT_* below are offsets within that last row; at(inv, slot) gives the real index.
+    private static final int SLOT_LIMIT_ROW = 27;
+    private static final int SLOT_PREV = 0;
+    private static final int SLOT_PAGE = 1;
+    private static final int SLOT_NEXT = 2;
+    private static final int SLOT_PROFESSION = 3;
+    private static final int SLOT_TYPE = 4;
+    private static final int SLOT_LEVEL = 5;
+    private static final int SLOT_NAME = 6;
+    private static final int SLOT_PERMISSION = 7;
+    private static final int SLOT_DELETE = 8;
+
+    private static int at(Inventory inv, int controlSlot) {
+        return inv.getSize() - 9 + controlSlot;
+    }
+
+    private static boolean hasLimitRow(Inventory inv) {
+        return inv.getSize() == 9 * 5;
+    }
+
+    private boolean advancedMode() {
+        return plugin.getConfig().getBoolean("advanced-mode", false);
+    }
 
     private VillagerTradeEdit plugin;
     YskLibWrapper wrapper;
@@ -86,6 +104,43 @@ public class VillagerEditListener implements Listener {
     // Tracks temporarily removed Hero of the Village effects per player during trading
     private final Map<UUID, PotionEffect> removedHotv = new HashMap<>();
     private final Map<UUID, Consumer<String>> pendingChatPrompts = new ConcurrentHashMap<>();
+    // Open per-player merchants that carry limited trades; Paper hands back the same Merchant instance
+    private final Map<Merchant, MerchantSession> merchantSessions = new ConcurrentHashMap<>();
+
+    // restockTimers: pending restock refresh per trade index, cancelled when the window really closes
+    private record MerchantSession(UUID villager, List<TradeLimit> limits, Player player, Map<Integer, WrappedTask> restockTimers) { }
+    // Merchants being reopened by the plugin; their close must keep the session and its timers
+    private final Set<Merchant> reopeningMerchants = ConcurrentHashMap.newKeySet();
+
+    // Limit menu opened from the editor's limit row; edits one trade's limit in the editor buffer
+    private static final int LIMIT_MENU_PREVIEW = 4;
+    private static final int LIMIT_MENU_USES = 11;
+    private static final int LIMIT_MENU_RESTOCK = 13;
+    private static final int LIMIT_MENU_WHO = 15;
+    private static final int LIMIT_MENU_DONE = 22;
+    private final Map<Inventory, LimitMenu> limitMenus = new HashMap<>();
+    // Limit menus closed for a chat prompt; their close must not return to the editor
+    private final Set<Inventory> suspendedLimitMenus = new HashSet<>();
+
+    private static final class LimitMenu {
+        final Villager villager;
+        final Inventory editor;
+        final int idx;
+        int uses;
+        long interval;
+        boolean global;
+
+        LimitMenu(Villager villager, Inventory editor, int idx, TradeLimit limit) {
+            this.villager = villager;
+            this.editor = editor;
+            this.idx = idx;
+            if (limit != null) {
+                uses = limit.limit();
+                interval = limit.intervalMillis();
+                global = limit.global();
+            }
+        }
+    }
 
     private final NamespacedKey STATIC_KEY;
     private final NamespacedKey PROFESSION_KEY;
@@ -96,7 +151,9 @@ public class VillagerEditListener implements Listener {
     private final NamespacedKey LEVEL_KEY;
     private final NamespacedKey FORCE_SPAWN_KEY;
     private final org.bukkit.NamespacedKey VTE_ID_KEY;
+    private final NamespacedKey LIMITS_KEY;
     private final VillagerRegistry registry;
+    private final TradeStock tradeStock;
     FoliaLib foliaLib;
 
 
@@ -114,6 +171,8 @@ public class VillagerEditListener implements Listener {
         FORCE_SPAWN_KEY = plugin.getForceSpawnKey();
         VTE_ID_KEY = plugin.getVteIdKey();
         registry = plugin.getVillagerRegistry();
+        LIMITS_KEY = new NamespacedKey(plugin, "trade_limits");
+        tradeStock = plugin.getTradeStock();
     }
 
 
@@ -452,9 +511,24 @@ public class VillagerEditListener implements Listener {
             inv.setItem(col + 9, cloneOrAir(row.ingredient2));
             inv.setItem(col + 18, cloneOrAir(row.result));
         }
+        if (hasLimitRow(inv)) {
+            for (int col = 0; col < 9; col++) {
+                int idx = start + col;
+                inv.setItem(SLOT_LIMIT_ROW + col, limitButton(idx < rows.size() ? rows.get(idx).limit : null));
+            }
+        }
 
         setupControls(inv, villager);
         updatePageIndicator(inv, page, computeTotalPages(villager));
+    }
+
+    private ItemStack limitButton(TradeLimit limit) {
+        ItemStack item = new ItemStack(limit == null ? Material.GRAY_DYE : Material.CLOCK);
+        ItemMeta meta = item.getItemMeta();
+        meta.displayName(styledLabel("Limit", limit == null ? "(none)" : limit.describe()));
+        meta.lore(List.of(Component.text("Click to limit the trade above", NamedTextColor.GRAY)));
+        item.setItemMeta(meta);
+        return item;
     }
 
     private void syncVisiblePageToBuffer(Villager villager, Inventory inv) {
@@ -467,6 +541,7 @@ public class VillagerEditListener implements Listener {
             ItemStack i2 = inv.getItem(col + 9);
             ItemStack res = inv.getItem(col + 18);
             RecipeRow row = new RecipeRow(i1, i2, res);
+            if (idx < rows.size()) row.limit = rows.get(idx).limit;
             if (idx >= rows.size()) {
                 if (!row.isEmpty()) {
                     while (rows.size() <= idx)
@@ -483,18 +558,24 @@ public class VillagerEditListener implements Listener {
         return editBuffer.computeIfAbsent(villager, v -> new ArrayList<>());
     }
 
-    private void initBufferFromVillager(Villager villager) {
-        // Must run on villager's region thread
-        foliaLib.getScheduler().runAtEntity(villager, task -> {
-            List<RecipeRow> list = new ArrayList<>();
-            for (MerchantRecipe mr : villager.getRecipes()) {
-                ItemStack i1 = mr.getIngredients().size() > 0 ? mr.getIngredients().get(0) : null;
-                ItemStack i2 = mr.getIngredients().size() > 1 ? mr.getIngredients().get(1) : null;
-                ItemStack res = mr.getResult();
-                list.add(new RecipeRow(i1, i2, res));
-            }
-            editBuffer.put(villager, list);
-        });
+    // Must run on villager's region thread
+    private List<RecipeRow> bufferFromVillager(Villager villager) {
+        List<TradeLimit> limits = readLimits(villager);
+        List<MerchantRecipe> recipes = villager.getRecipes();
+        List<RecipeRow> list = new ArrayList<>(recipes.size());
+        for (int i = 0; i < recipes.size(); i++) {
+            MerchantRecipe mr = recipes.get(i);
+            ItemStack i1 = mr.getIngredients().size() > 0 ? mr.getIngredients().get(0) : null;
+            ItemStack i2 = mr.getIngredients().size() > 1 ? mr.getIngredients().get(1) : null;
+            RecipeRow row = new RecipeRow(i1, i2, mr.getResult());
+            row.limit = i < limits.size() ? limits.get(i) : null;
+            list.add(row);
+        }
+        return list;
+    }
+
+    private List<TradeLimit> readLimits(Villager villager) {
+        return TradeLimit.decode(villager.getPersistentDataContainer().get(LIMITS_KEY, PersistentDataType.STRING));
     }
 
     private ItemStack cloneOrAir(ItemStack stack) {
@@ -503,50 +584,47 @@ public class VillagerEditListener implements Listener {
     }
 
     private void setupControls(Inventory inv, Villager villager) {
-        // New layout: [Prev][Page][Next] [Prof][Type][Level][Name][Perm] [Del]
-        //              27    28    29     30    31    32     33    34     35
-        for (int i = 27; i < inv.getSize(); i++) {
+        for (int i = at(inv, 0); i < inv.getSize(); i++) {
             inv.setItem(i, new ItemStack(Material.BLACK_STAINED_GLASS_PANE));
         }
 
-        // Navigation (left side: 27-29)
-        // Previous page button (slot 27)
+        // Navigation (left side)
+        // Previous page button
         ItemStack prev = new ItemStack(Material.ARROW);
         ItemMeta pm = prev.getItemMeta();
         pm.displayName(Component.text("Prev", NamedTextColor.GOLD));
         pm.lore(List.of(Component.text("Previous page", NamedTextColor.GRAY)));
         prev.setItemMeta(pm);
-        inv.setItem(SLOT_PREV, prev);
+        inv.setItem(at(inv, SLOT_PREV), prev);
 
-        // Page indicator at 28 - set via updatePageIndicator()
+        // Page indicator - set via updatePageIndicator()
 
-        // Next page button (slot 29)
+        // Next page button
         ItemStack next = new ItemStack(Material.ARROW);
         ItemMeta nm = next.getItemMeta();
         nm.displayName(Component.text("Next", NamedTextColor.GOLD));
         nm.lore(List.of(Component.text("Next page", NamedTextColor.GRAY)));
         next.setItemMeta(nm);
-        inv.setItem(SLOT_NEXT, next);
+        inv.setItem(at(inv, SLOT_NEXT), next);
 
-        // Villager properties (center: 30-34)
-        // Profession at 30
-        inv.setItem(SLOT_PROFESSION, new ItemStack(Material.LEATHER_CHESTPLATE));
+        // Villager properties (center)
+        inv.setItem(at(inv, SLOT_PROFESSION), new ItemStack(Material.LEATHER_CHESTPLATE));
 
         foliaLib.getScheduler().runAtEntity(villager, task -> {
-            // Profession at 30
+            // Profession
             Villager.Profession displayProfession = pendingProfessionMap.getOrDefault(villager, villager.getProfession());
             updateProfessionDisplayItem(inv, displayProfession);
 
-            // Type at 31
+            // Type
             updateTypeDisplayItem(inv, villager.getVillagerType());
 
-            // Level at 32
+            // Level
             updateLevelDisplayItem(inv, villager.getVillagerLevel());
 
-            // Name at 33
+            // Name
             updateNameDisplayItem(inv, villager.customName());
 
-            // Permission at 34
+            // Permission
             String currentPerm = villager.getPersistentDataContainer().get(PERMISSION_KEY, PersistentDataType.STRING);
             updatePermissionDisplayItem(inv, currentPerm);
         });
@@ -557,7 +635,7 @@ public class VillagerEditListener implements Listener {
         dm.displayName(Component.text("Delete Villager", NamedTextColor.RED));
         dm.lore(List.of(Component.text("Click to remove this villager", NamedTextColor.GRAY)));
         delete.setItemMeta(dm);
-        inv.setItem(SLOT_DELETE, delete);
+        inv.setItem(at(inv, SLOT_DELETE), delete);
     }
 
     private void updatePageIndicator(Inventory inv, int page, int totalPages) {
@@ -565,7 +643,7 @@ public class VillagerEditListener implements Listener {
         ItemMeta meta = indicator.getItemMeta();
         meta.displayName(styledLabel("Page", (page + 1) + "/" + totalPages));
         indicator.setItemMeta(meta);
-        inv.setItem(SLOT_PAGE, indicator);
+        inv.setItem(at(inv, SLOT_PAGE), indicator);
     }
 
     private int countNonEmptyRows(List<RecipeRow> rows) {
@@ -585,6 +663,7 @@ public class VillagerEditListener implements Listener {
         final ItemStack ingredient1;
         final ItemStack ingredient2;
         final ItemStack result;
+        TradeLimit limit;
 
         RecipeRow(ItemStack i1, ItemStack i2, ItemStack res) {
             this.ingredient1 = i1 == null ? new ItemStack(Material.AIR) : i1.clone();
@@ -649,9 +728,19 @@ public class VillagerEditListener implements Listener {
         // A villager entity holds a single trading player; Paper's openMerchant(villager, force)
         // closes the previous trader's UI to hand it over. A detached Merchant per player avoids that.
         foliaLib.getScheduler().runAtEntity(villager, task -> {
+            List<TradeLimit> limits = advancedMode() ? readLimits(villager) : List.of();
+            List<MerchantRecipe> villagerRecipes = villager.getRecipes();
             List<MerchantRecipe> recipes = new ArrayList<>();
-            for (MerchantRecipe r : villager.getRecipes()) {
-                MerchantRecipe copy = new MerchantRecipe(cloneOrAir(r.getResult()), r.getMaxUses());
+            List<Integer> soldOut = new ArrayList<>();
+            for (int i = 0; i < villagerRecipes.size(); i++) {
+                MerchantRecipe r = villagerRecipes.get(i);
+                TradeLimit limit = i < limits.size() ? limits.get(i) : null;
+                int used = limit == null ? 0 : tradeStock.used(villager.getUniqueId(), i, player.getUniqueId(), limit);
+                if (limit != null && used >= limit.limit()) soldOut.add(i);
+                // A limited copy shows vanilla's sold-out state once uses reach maxUses
+                MerchantRecipe copy = limit == null
+                        ? new MerchantRecipe(cloneOrAir(r.getResult()), r.getMaxUses())
+                        : new MerchantRecipe(cloneOrAir(r.getResult()), used, limit.limit(), false);
                 for (ItemStack ing : r.getIngredients()) {
                     if (ing != null && ing.getType() != Material.AIR) {
                         copy.addIngredient(cloneOrAir(ing));
@@ -664,6 +753,11 @@ public class VillagerEditListener implements Listener {
             Component name = villager.customName();
             Merchant merchant = name != null ? Bukkit.createMerchant(name) : Bukkit.createMerchant();
             merchant.setRecipes(recipes);
+            if (limits.stream().anyMatch(Objects::nonNull)) {
+                MerchantSession session = new MerchantSession(villager.getUniqueId(), limits, player, new ConcurrentHashMap<>());
+                merchantSessions.put(merchant, session);
+                for (int i : soldOut) scheduleRestockRefresh(merchant, session, i);
+            }
 
             foliaLib.getScheduler().runAtEntity(player, ptask -> {
                 player.openMerchant(merchant, true);
@@ -687,30 +781,21 @@ public class VillagerEditListener implements Listener {
         }
         Inventory inv = getInventoryFromVillager(villager);
         if (inv == null) {
-            inv = Bukkit.createInventory(null, 9 * 4, Component.text("Villager Trade Edit"));
+            inv = Bukkit.createInventory(null, 9 * (advancedMode() ? 5 : 4), Component.text("Villager Trade Edit"));
             pageMap.put(inv, 0);
-            // Initialize buffer with villager's current trades if not already done
-            if (!editBuffer.containsKey(villager)) {
-                final Inventory finalInv = inv;
-                foliaLib.getScheduler().runAtEntity(villager, task -> {
-                    List<RecipeRow> list = new ArrayList<>();
-                    for (MerchantRecipe mr : villager.getRecipes()) {
-                        ItemStack i1 = mr.getIngredients().size() > 0 ? mr.getIngredients().get(0) : null;
-                        ItemStack i2 = mr.getIngredients().size() > 1 ? mr.getIngredients().get(1) : null;
-                        ItemStack res = mr.getResult();
-                        list.add(new RecipeRow(i1, i2, res));
-                    }
-                    editBuffer.put(villager, list);
+            // A buffer only lives while an editor is open; a leftover one may be stale, so always reload here
+            final Inventory finalInv = inv;
+            foliaLib.getScheduler().runAtEntity(villager, task -> {
+                editBuffer.put(villager, bufferFromVillager(villager));
 
-                    // Now render the page with the loaded trades — open must run on player's region thread (Folia/Canvas 26.1 enforces)
-                    foliaLib.getScheduler().runAtEntity(player, (task2) -> {
-                        renderPage(villager, finalInv, pageMap.getOrDefault(finalInv, 0));
-                        inventoryMap.put(finalInv, villager);
-                        player.openInventory(finalInv);
-                    });
+                // Now render the page with the loaded trades — open must run on player's region thread (Folia/Canvas 26.1 enforces)
+                foliaLib.getScheduler().runAtEntity(player, (task2) -> {
+                    renderPage(villager, finalInv, pageMap.getOrDefault(finalInv, 0));
+                    inventoryMap.put(finalInv, villager);
+                    player.openInventory(finalInv);
                 });
-                return;
-            }
+            });
+            return;
         }
         final Inventory finalInv2 = inv;
         foliaLib.getScheduler().runAtEntity(player, ptask -> {
@@ -776,12 +861,12 @@ public class VillagerEditListener implements Listener {
     }
 
     private void updatePermissionDisplayItem(Inventory inv, String permission) {
-        if (inv == null || inv.getSize() <= SLOT_PERMISSION) {
-            wrapper.logWarn("Inventory size is invalid or does not contain permission slot.");
+        if (inv == null) {
+            wrapper.logWarn("Permission display update skipped: no inventory.");
             return;
         }
 
-        ItemStack setPermissionItem = inv.getItem(SLOT_PERMISSION);
+        ItemStack setPermissionItem = inv.getItem(at(inv, SLOT_PERMISSION));
         if (setPermissionItem == null || setPermissionItem.getType() == Material.BLACK_STAINED_GLASS_PANE) {
             setPermissionItem = new ItemStack(Material.WRITABLE_BOOK);
         }
@@ -790,7 +875,7 @@ public class VillagerEditListener implements Listener {
         setPermissionMeta.displayName(styledLabel("Permission", value));
         setPermissionMeta.lore(List.of(Component.text("Click to set required permission", NamedTextColor.GRAY)));
         setPermissionItem.setItemMeta(setPermissionMeta);
-        inv.setItem(SLOT_PERMISSION, setPermissionItem);
+        inv.setItem(at(inv, SLOT_PERMISSION), setPermissionItem);
     }
 
 
@@ -804,6 +889,13 @@ public class VillagerEditListener implements Listener {
      */
     @EventHandler
     public void onInventoryClick(InventoryClickEvent event) {
+        LimitMenu limitMenu = limitMenus.get(event.getView().getTopInventory());
+        if (limitMenu != null) {
+            event.setCancelled(true);
+            handleLimitMenuClick(event.getView().getTopInventory(), limitMenu, (Player) event.getWhoClicked(), event.getRawSlot());
+            return;
+        }
+
         Inventory inv = event.getView().getTopInventory();
         if (!inventoryMap.containsKey(inv)) {
             return;
@@ -815,24 +907,31 @@ public class VillagerEditListener implements Listener {
         int raw = event.getRawSlot();
         int topSize = inv.getSize();
 
-        // Editing clicks in top trade area (0..26)
-        if (raw < topSize && raw < 27) {
+        // Editing clicks in top trade area (rows 0-2)
+        if (raw < topSize && raw < SLOT_LIMIT_ROW) {
             tradeAlteredMap.put(inv, true);
             int currentPage = pageMap.getOrDefault(inv, 0);
             foliaLib.getScheduler().runNextTick((task) -> {
+                if (!inventoryMap.containsKey(inv)) return; // closed before this tick
                 syncVisiblePageToBuffer(villager, inv);
                 updatePageIndicator(inv, currentPage, computeTotalPages(villager));
             });
             return; // allow vanilla placement behavior; no cancel
         }
 
-        // Top control bar (27..35)
-        if (raw < topSize && raw >= 27) {
+        // Limit row and control bar
+        if (raw < topSize && raw >= SLOT_LIMIT_ROW) {
             event.setCancelled(true);
         }
 
+        if (hasLimitRow(inv) && raw >= SLOT_LIMIT_ROW && raw < SLOT_LIMIT_ROW + 9) {
+            handleSetLimit(villager, player, inv, pageMap.getOrDefault(inv, 0) * 9 + raw - SLOT_LIMIT_ROW);
+            return;
+        }
+        int control = raw - at(inv, 0);
+
         // Navigation
-        if (raw == SLOT_PREV && clickedItem != null) {
+        if (control == SLOT_PREV && clickedItem != null) {
             // Prev page
             syncVisiblePageToBuffer(villager, inv);
             int page = Math.max(0, pageMap.getOrDefault(inv, 0) - 1);
@@ -841,7 +940,7 @@ public class VillagerEditListener implements Listener {
             event.setCancelled(true);
         }
         // SLOT_PAGE is page indicator (no click action)
-        if (raw == SLOT_NEXT && clickedItem != null) {
+        if (control == SLOT_NEXT && clickedItem != null) {
             // Next page
             syncVisiblePageToBuffer(villager, inv);
             int total = computeTotalPages(villager);
@@ -852,29 +951,29 @@ public class VillagerEditListener implements Listener {
         }
 
         // Villager properties
-        if (raw == SLOT_PROFESSION && clickedItem != null) {
+        if (control == SLOT_PROFESSION && clickedItem != null) {
             handleProfessionChange(villager, player, inv);
             event.setCancelled(true);
         }
-        if (raw == SLOT_TYPE && clickedItem != null) {
+        if (control == SLOT_TYPE && clickedItem != null) {
             handleTypeChange(villager, player, inv);
             event.setCancelled(true);
         }
-        if (raw == SLOT_LEVEL && clickedItem != null) {
+        if (control == SLOT_LEVEL && clickedItem != null) {
             handleLevelChange(villager, player, inv);
             event.setCancelled(true);
         }
-        if (raw == SLOT_NAME && clickedItem != null) {
+        if (control == SLOT_NAME && clickedItem != null) {
             handleSetName(villager, player, inv);
             event.setCancelled(true);
         }
-        if (raw == SLOT_PERMISSION && clickedItem != null) {
+        if (control == SLOT_PERMISSION && clickedItem != null) {
             handleSetPermission(villager, player, inv);
             event.setCancelled(true);
         }
 
         // Delete
-        if (raw == SLOT_DELETE && clickedItem != null) {
+        if (control == SLOT_DELETE && clickedItem != null) {
             handleDeleteVillager(villager, player, inv);
             event.setCancelled(true);
         }
@@ -884,6 +983,7 @@ public class VillagerEditListener implements Listener {
         if (raw >= topSize) {
             int currentPage = pageMap.getOrDefault(inv, 0);
             foliaLib.getScheduler().runNextTick((task) -> {
+                if (!inventoryMap.containsKey(inv)) return; // closed before this tick
                 syncVisiblePageToBuffer(villager, inv);
                 updatePageIndicator(inv, currentPage, computeTotalPages(villager));
             });
@@ -969,12 +1069,213 @@ public class VillagerEditListener implements Listener {
         prompt.accept(event.getMessage());
     }
 
+    private void handleSetLimit(Villager villager, Player player, Inventory editor, int idx) {
+        List<RecipeRow> rows = ensureBuffer(villager);
+        RecipeRow row = idx < rows.size() ? rows.get(idx) : null;
+        LimitMenu menu = new LimitMenu(villager, editor, idx, row == null ? null : row.limit);
+        Inventory menuInv = Bukkit.createInventory(null, 27, Component.text("Trade limit"));
+        limitMenus.put(menuInv, menu);
+        renderLimitMenu(menuInv, menu);
+        suspendedInventories.add(editor);
+        foliaLib.getScheduler().runAtEntity(player, task -> player.openInventory(menuInv));
+    }
+
+    private void renderLimitMenu(Inventory inv, LimitMenu menu) {
+        for (int i = 0; i < inv.getSize(); i++) inv.setItem(i, new ItemStack(Material.GRAY_STAINED_GLASS_PANE));
+        List<RecipeRow> rows = ensureBuffer(menu.villager);
+        ItemStack result = menu.idx < rows.size() ? rows.get(menu.idx).result : null;
+        if (result != null && result.getType() != Material.AIR) inv.setItem(LIMIT_MENU_PREVIEW, result.clone());
+
+        ItemStack uses = menuButton(Material.PAPER, "Uses", menu.uses == 0 ? "no limit" : String.valueOf(menu.uses),
+                "Click, then type a number in chat", "0 removes the limit");
+        uses.setAmount(Math.max(1, Math.min(64, menu.uses)));
+        inv.setItem(LIMIT_MENU_USES, uses);
+        inv.setItem(LIMIT_MENU_RESTOCK, menuButton(Material.CLOCK, "Restock", TradeLimit.describeInterval(menu.interval),
+                "Click, then type 30m, 1h, 2d or never", "Starts at the first purchase after a restock"));
+        inv.setItem(LIMIT_MENU_WHO, menu.global
+                ? menuButton(Material.ENDER_CHEST, "Who", "everyone shares", "One stock for all players", "Click to switch")
+                : menuButton(Material.PLAYER_HEAD, "Who", "each player", "Every player has their own uses", "Click to switch"));
+        inv.setItem(LIMIT_MENU_DONE, menuButton(Material.LIME_DYE, "Done", "", "Back to the editor"));
+    }
+
+    private ItemStack menuButton(Material material, String label, String value, String... lore) {
+        ItemStack item = new ItemStack(material);
+        ItemMeta meta = item.getItemMeta();
+        meta.displayName(value.isEmpty() ? Component.text(label, NamedTextColor.GOLD) : styledLabel(label, value));
+        List<Component> lines = new ArrayList<>();
+        for (String line : lore) lines.add(Component.text(line, NamedTextColor.GRAY));
+        meta.lore(lines);
+        item.setItemMeta(meta);
+        return item;
+    }
+
+    private void handleLimitMenuClick(Inventory menuInv, LimitMenu menu, Player player, int raw) {
+        switch (raw) {
+            case LIMIT_MENU_USES -> {
+                suspendedLimitMenus.add(menuInv);
+                player.closeInventory();
+                promptValue(player, "enterUsesPrompt", TradeLimit::parseUses,
+                        uses -> reopenLimitMenu(player, menuInv, m -> m.uses = uses),
+                        () -> reopenLimitMenu(player, menuInv, m -> { }));
+            }
+            case LIMIT_MENU_RESTOCK -> {
+                suspendedLimitMenus.add(menuInv);
+                player.closeInventory();
+                promptValue(player, "enterRestockPrompt", TradeLimit::parseInterval,
+                        interval -> reopenLimitMenu(player, menuInv, m -> m.interval = interval),
+                        () -> reopenLimitMenu(player, menuInv, m -> { }));
+            }
+            case LIMIT_MENU_WHO -> {
+                menu.global = !menu.global;
+                applyLimit(menu);
+                renderLimitMenu(menuInv, menu);
+            }
+            case LIMIT_MENU_DONE -> player.closeInventory();
+            default -> { }
+        }
+    }
+
+    private void reopenLimitMenu(Player player, Inventory menuInv, Consumer<LimitMenu> change) {
+        foliaLib.getScheduler().runAtEntity(player, task -> {
+            LimitMenu menu = limitMenus.get(menuInv);
+            if (menu == null) return;
+            change.accept(menu);
+            applyLimit(menu);
+            renderLimitMenu(menuInv, menu);
+            player.openInventory(menuInv);
+        });
+    }
+
+    private void applyLimit(LimitMenu menu) {
+        List<RecipeRow> rows = ensureBuffer(menu.villager);
+        while (rows.size() <= menu.idx) rows.add(new RecipeRow(null, null, null));
+        rows.get(menu.idx).limit = menu.uses > 0 ? new TradeLimit(menu.uses, menu.interval, menu.global) : null;
+    }
+
+    /** Asks for one value in chat, asking again on bad input; {@code cancel} runs {@code onCancel}. */
+    private <T> void promptValue(Player player, String promptKey, Function<String, T> parse, Consumer<T> onValue, Runnable onCancel) {
+        wrapper.sendMessage(player, promptKey);
+        pendingChatPrompts.put(player.getUniqueId(), input -> {
+            if (input.trim().equalsIgnoreCase("cancel")) {
+                onCancel.run();
+                return;
+            }
+            T value;
+            try {
+                value = parse.apply(input);
+            } catch (IllegalArgumentException e) {
+                wrapper.sendMessage(player, "invalidInput", "0", e.getMessage());
+                promptValue(player, promptKey, parse, onValue, onCancel);
+                return;
+            }
+            onValue.accept(value);
+        });
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onPurchase(PlayerPurchaseEvent event) {
+        MerchantSession session = merchantSessions.get(event.getMerchant());
+        if (session == null) return;
+        List<MerchantRecipe> recipes = event.getMerchant().getRecipes();
+        int index = -1;
+        for (int i = 0; i < recipes.size(); i++) {
+            if (recipes.get(i) == event.getTrade()) {
+                index = i;
+                break;
+            }
+        }
+        if (index < 0) {
+            wrapper.logWarn("Purchased trade not found on its merchant; limit not applied");
+            return;
+        }
+        TradeLimit limit = index < session.limits().size() ? session.limits().get(index) : null;
+        if (limit == null) return;
+        // Global stock may have been bought out by another player since this window opened
+        UUID buyer = event.getPlayer().getUniqueId();
+        if (!tradeStock.tryPurchase(session.villager(), index, buyer, limit)) {
+            // Paper resends this merchant's offers on cancel; marking it used up makes that show the sold-out state
+            event.getTrade().setUses(event.getTrade().getMaxUses());
+            event.setCancelled(true);
+            wrapper.sendMessage(event.getPlayer(), "tradeSoldOut");
+            scheduleRestockRefresh(event.getMerchant(), session, index);
+            return;
+        }
+        int used = tradeStock.used(session.villager(), index, buyer, limit);
+        if (event.getTrade().getUses() != used - 1) {
+            // A restock happened while the window was open. Vanilla adds one use after the event, so start it
+            // from the stock's count; the client counts the use itself, so reopen once the trade is done.
+            event.getTrade().setUses(used - 1);
+            Merchant merchant = event.getMerchant();
+            foliaLib.getScheduler().runAtEntity(event.getPlayer(), task -> reopenMerchant(merchant, session, () -> { }));
+        }
+        if (used >= limit.limit()) {
+            scheduleRestockRefresh(event.getMerchant(), session, index);
+            if (limit.global()) refreshSoldOut(session.villager(), index, event.getMerchant());
+        }
+    }
+
+    /** Shows a just-emptied global trade as sold out in other players' open windows. */
+    private void refreshSoldOut(UUID villager, int index, Merchant buyerMerchant) {
+        for (Map.Entry<Merchant, MerchantSession> entry : merchantSessions.entrySet()) {
+            Merchant merchant = entry.getKey();
+            MerchantSession session = entry.getValue();
+            if (merchant == buyerMerchant || !session.villager().equals(villager)) continue;
+            foliaLib.getScheduler().runAtEntity(session.player(), task -> {
+                MerchantRecipe recipe = merchant.getRecipe(index);
+                reopenMerchant(merchant, session, () -> recipe.setUses(recipe.getMaxUses()));
+                scheduleRestockRefresh(merchant, session, index);
+            });
+        }
+    }
+
+    /** Makes a sold-out trade buyable again in an open window once its stock restocks. */
+    private void scheduleRestockRefresh(Merchant merchant, MerchantSession session, int index) {
+        TradeLimit limit = session.limits().get(index);
+        Player viewer = session.player();
+        long restockAt = tradeStock.restockAt(session.villager(), index, viewer.getUniqueId(), limit);
+        if (restockAt == 0 || session.restockTimers().containsKey(index)) return;
+        long delay = Math.max(0, restockAt - System.currentTimeMillis()) + 50;
+        WrappedTask timer = foliaLib.getScheduler().runAtEntityLater(viewer, () -> {
+            session.restockTimers().remove(index);
+            if (merchantSessions.get(merchant) != session) return; // window closed
+            int used = tradeStock.used(session.villager(), index, viewer.getUniqueId(), limit);
+            if (used >= limit.limit()) {
+                // Ticks can run ahead of the wall clock, and shared stock may be bought again; wait for the next restock
+                scheduleRestockRefresh(merchant, session, index);
+                return;
+            }
+            reopenMerchant(merchant, session, () -> merchant.getRecipe(index).setUses(used));
+        }, delay, TimeUnit.MILLISECONDS);
+        session.restockTimers().put(index, timer);
+    }
+
+    /**
+     * Applies {@code change} to a player's open trade window and reopens it so the client sees it.
+     * Paper has no API to resend offers to an open merchant; reopening resets the trade selection.
+     * Must run on the viewer's thread; does nothing once the window is closed.
+     */
+    private void reopenMerchant(Merchant merchant, MerchantSession session, Runnable change) {
+        Player viewer = session.player();
+        if (!(viewer.getOpenInventory().getTopInventory() instanceof MerchantInventory open)
+                || open.getMerchant() != merchant) {
+            return;
+        }
+        change.run();
+        reopeningMerchants.add(merchant);
+        try {
+            viewer.openMerchant(merchant, true);
+        } finally {
+            reopeningMerchants.remove(merchant);
+        }
+    }
+
     private void handleDeleteVillager(Villager villager, Player player, Inventory inv) {
         // Proactively drop GUI state so InventoryClose doesn't try to save
         inventoryMap.remove(inv);
         tradeAlteredMap.remove(inv);
         pageMap.remove(inv);
         editBuffer.remove(villager);
+        tradeStock.clearVillager(villager.getUniqueId());
         pendingProfessionMap.remove(villager);
         permissionMap.remove(villager.getUniqueId());
         staticMap.remove(villager.getUniqueId());
@@ -1215,7 +1516,7 @@ public class VillagerEditListener implements Listener {
      * @param nextProfession The Profession object representing the next profession for the Villager entity.
      */
     private void updateProfessionDisplayItem(Inventory inv, Villager.Profession nextProfession) {
-        ItemStack changeProfessionItem = inv.getItem(SLOT_PROFESSION);
+        ItemStack changeProfessionItem = inv.getItem(at(inv, SLOT_PROFESSION));
         if (changeProfessionItem == null) {
             changeProfessionItem = new ItemStack(Material.LEATHER_CHESTPLATE);
         }
@@ -1223,7 +1524,7 @@ public class VillagerEditListener implements Listener {
         meta.displayName(styledLabel("Profession", toTitleCase(nextProfession.getKey().getKey())));
         meta.lore(List.of(Component.text("Click to change profession", NamedTextColor.GRAY)));
         changeProfessionItem.setItemMeta(meta);
-        inv.setItem(SLOT_PROFESSION, changeProfessionItem);
+        inv.setItem(at(inv, SLOT_PROFESSION), changeProfessionItem);
     }
 
     /**
@@ -1238,7 +1539,7 @@ public class VillagerEditListener implements Listener {
         meta.displayName(styledLabel("Type", toTitleCase(type.getKey().getKey())));
         meta.lore(List.of(Component.text("Click to change biome appearance", NamedTextColor.GRAY)));
         typeItem.setItemMeta(meta);
-        inv.setItem(SLOT_TYPE, typeItem);
+        inv.setItem(at(inv, SLOT_TYPE), typeItem);
     }
 
     /**
@@ -1253,7 +1554,7 @@ public class VillagerEditListener implements Listener {
         meta.displayName(styledLabel("Level", getLevelName(level)));
         meta.lore(List.of(Component.text("Click to change trading level", NamedTextColor.GRAY)));
         levelItem.setItemMeta(meta);
-        inv.setItem(SLOT_LEVEL, levelItem);
+        inv.setItem(at(inv, SLOT_LEVEL), levelItem);
     }
 
     /**
@@ -1307,7 +1608,7 @@ public class VillagerEditListener implements Listener {
         setNameMeta.displayName(label);
         setNameMeta.lore(List.of(Component.text("Click to set custom name", NamedTextColor.GRAY)));
         setNameItem.setItemMeta(setNameMeta);
-        inv.setItem(SLOT_NAME, setNameItem);
+        inv.setItem(at(inv, SLOT_NAME), setNameItem);
     }
 
     private String getPlainName(Villager villager) {
@@ -1440,6 +1741,17 @@ public class VillagerEditListener implements Listener {
     @EventHandler
     public void onInventoryClose(InventoryCloseEvent event) {
         Inventory inv = event.getInventory();
+        LimitMenu limitMenu = limitMenus.get(inv);
+        if (limitMenu != null) {
+            if (suspendedLimitMenus.remove(inv)) return;
+            limitMenus.remove(inv);
+            Player player = (Player) event.getPlayer();
+            foliaLib.getScheduler().runAtEntity(player, task -> {
+                renderPage(limitMenu.villager, limitMenu.editor, pageMap.getOrDefault(limitMenu.editor, 0));
+                player.openInventory(limitMenu.editor);
+            });
+            return;
+        }
         if (inventoryMap.containsKey(inv)) {
             Villager villager = inventoryMap.get(inv);
             Player player = (Player) event.getPlayer();
@@ -1454,6 +1766,7 @@ public class VillagerEditListener implements Listener {
             // Build new recipes from the visible buffer and save
             syncVisiblePageToBuffer(villager, inv);
             List<MerchantRecipe> newRecipes = new ArrayList<>();
+            List<TradeLimit> newLimits = new ArrayList<>();
             for (RecipeRow row : ensureBuffer(villager)) {
                 if (row.isEmpty()) continue;
                 MerchantRecipe newRecipe = new MerchantRecipe(cloneOrAir(row.result), 9999);
@@ -1465,7 +1778,9 @@ public class VillagerEditListener implements Listener {
                 }
                 neutralizeRecipeDiscounts(newRecipe);
                 newRecipes.add(newRecipe);
+                newLimits.add(row.limit);
             }
+            if (newLimits.stream().allMatch(Objects::isNull)) newLimits.clear();
 
             // Only save for managed/static villagers (editor only opens for these)
             if (isVillagerManaged(villager)) {
@@ -1482,6 +1797,15 @@ public class VillagerEditListener implements Listener {
                         pendingProfessionMap.remove(villager);
                     }
 
+                    // Counters are per trade index, so any change to the trades or limits starts them over
+                    if (!sameTrades(villager.getRecipes(), newRecipes) || !readLimits(villager).equals(newLimits)) {
+                        tradeStock.clearVillager(villager.getUniqueId());
+                    }
+                    if (newLimits.isEmpty()) {
+                        villager.getPersistentDataContainer().remove(LIMITS_KEY);
+                    } else {
+                        villager.getPersistentDataContainer().set(LIMITS_KEY, PersistentDataType.STRING, TradeLimit.encode(newLimits));
+                    }
                     villager.setRecipes(newRecipes);
                     storeVillagerData(villager);
                     // Silent save; no chat spam
@@ -1497,13 +1821,28 @@ public class VillagerEditListener implements Listener {
         }
 
         // Restore Hero of the Village if we removed it for a merchant trade
-        if (event.getPlayer() instanceof Player player && event.getInventory() instanceof MerchantInventory) {
+        if (event.getPlayer() instanceof Player player && event.getInventory() instanceof MerchantInventory merchantInv) {
+            if (!reopeningMerchants.contains(merchantInv.getMerchant())) {
+                MerchantSession closed = merchantSessions.remove(merchantInv.getMerchant());
+                if (closed != null) closed.restockTimers().values().forEach(WrappedTask::cancel);
+            }
             UUID id = player.getUniqueId();
             PotionEffect prev = removedHotv.remove(id);
             if (prev != null) {
                 player.addPotionEffect(prev);
             }
         }
+    }
+
+    private static boolean sameTrades(List<MerchantRecipe> a, List<MerchantRecipe> b) {
+        if (a.size() != b.size()) return false;
+        for (int i = 0; i < a.size(); i++) {
+            if (!a.get(i).getResult().equals(b.get(i).getResult())
+                    || !a.get(i).getIngredients().equals(b.get(i).getIngredients())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static final double TURN_RADIUS = 5.0;
