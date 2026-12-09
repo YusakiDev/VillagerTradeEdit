@@ -117,6 +117,7 @@ public class VillagerEditListener implements Listener {
     private final Set<Merchant> reopeningMerchants = ConcurrentHashMap.newKeySet();
     // Windows with a post-purchase refresh already queued for the next tick
     private final Set<Merchant> refreshingAfterPurchase = ConcurrentHashMap.newKeySet();
+    private final OfferRefresher offerRefresher = new OfferRefresher();
 
     // Limit menu opened from the editor's limit row; edits one trade's limit in the editor buffer
     private static final int LIMIT_MENU_PREVIEW = 4;
@@ -1239,8 +1240,8 @@ public class VillagerEditListener implements Listener {
     }
 
     /**
-     * Once the click that bought is done, reopens the buyer's window so each limited trade's text shows the
-     * new stock (the client also counts uses itself, so this keeps it in step), then cleans the bought items.
+     * Once the click that bought is done, shows the new stock on each limited trade in the buyer's window
+     * (the client counts uses itself, so this also keeps it in step), then cleans the bought items.
      * A shift-click buys several times in one tick; this runs once for all of them.
      */
     private void refreshAfterPurchase(Merchant merchant, MerchantSession session) {
@@ -1248,13 +1249,35 @@ public class VillagerEditListener implements Listener {
         Player player = session.player();
         foliaLib.getScheduler().runAtEntity(player, task -> {
             refreshingAfterPurchase.remove(merchant);
-            reopenMerchant(merchant, session, () -> {
-                for (int i = 0; i < session.limits().size(); i++) {
-                    if (session.limits().get(i) != null) refreshOffer(merchant, session, i);
-                }
-            });
+            List<Integer> limited = new ArrayList<>();
+            for (int i = 0; i < session.limits().size(); i++) {
+                if (session.limits().get(i) != null) limited.add(i);
+            }
+            updateWindow(merchant, session, limited);
             stripDisplayLore(player);
         });
+    }
+
+    /**
+     * Shows the current stock of {@code indexes} in a player's open trade window, in place when the server
+     * allows it, otherwise by reopening. Must run on the viewer's thread; does nothing once the window is closed.
+     */
+    private void updateWindow(Merchant merchant, MerchantSession session, List<Integer> indexes) {
+        Player viewer = session.player();
+        if (!(viewer.getOpenInventory().getTopInventory() instanceof MerchantInventory open)
+                || open.getMerchant() != merchant) {
+            return;
+        }
+        Map<Integer, ItemStack> results = new HashMap<>();
+        for (int i : indexes) {
+            TradeLimit limit = session.limits().get(i);
+            int used = tradeStock.used(session.villager(), i, viewer.getUniqueId(), limit);
+            merchant.getRecipe(i).setUses(used);
+            results.put(i, limitedCopy(session.base().get(i), limit, used,
+                    tradeStock.restockAt(session.villager(), i, viewer.getUniqueId(), limit)).getResult());
+        }
+        if (offerRefresher.refresh(viewer, merchant, results)) return;
+        reopenMerchant(merchant, session, () -> indexes.forEach(i -> refreshOffer(merchant, session, i)));
     }
 
     /**
@@ -1359,7 +1382,7 @@ public class VillagerEditListener implements Listener {
             MerchantSession session = entry.getValue();
             if (merchant == buyerMerchant || !session.villager().equals(villager)) continue;
             foliaLib.getScheduler().runAtEntity(session.player(), task -> {
-                reopenMerchant(merchant, session, () -> refreshOffer(merchant, session, index));
+                updateWindow(merchant, session, List.of(index));
                 scheduleRestockRefresh(merchant, session, index);
             });
         }
@@ -1381,14 +1404,14 @@ public class VillagerEditListener implements Listener {
                 scheduleRestockRefresh(merchant, session, index);
                 return;
             }
-            reopenMerchant(merchant, session, () -> refreshOffer(merchant, session, index));
+            updateWindow(merchant, session, List.of(index));
         }, delay, TimeUnit.MILLISECONDS);
         session.restockTimers().put(index, timer);
     }
 
     /**
-     * Applies {@code change} to a player's open trade window and reopens it so the client sees it.
-     * Paper has no API to resend offers to an open merchant; reopening resets the trade selection.
+     * Applies {@code change} to a player's open trade window and reopens it so the client sees it; the
+     * fallback when {@link OfferRefresher} can't update it in place. Reopening resets the trade selection.
      * Must run on the viewer's thread; does nothing once the window is closed.
      */
     private void reopenMerchant(Merchant merchant, MerchantSession session, Runnable change) {
