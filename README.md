@@ -41,7 +41,7 @@ For 1.21.x servers, use VillagerTradeEdit 1.4.10 instead (see the `mc-1.21` bran
 - `/vte reload` – Reloads the plugin configuration.
 - Right-click a managed villager – Opens your personal trading menu respecting any per-villager permission.
 - Shift-right-click a managed villager – Opens the trade editor GUI.
-- Advanced mode only: click the clock/dye under a trade column in the editor – Sets that trade's limit in chat, e.g. `5 1h local`, `3 30m global`, `1` (never restocks) or `off`. Changing a villager's trades or limits resets its stock counters.
+- Advanced mode only: click the clock/dye under a trade column in the editor – Opens that trade's limit menu: **Uses** (type a number, 0 = no limit), **Restock** (type `30m`, `1h`, `2d` or `never`) and **Who** (click to switch between each player and everyone sharing one stock). Changing a villager's trades or limits resets its stock counters.
 
 ### Permissions
 - `villagertradeedit.command` – Required for any `/vte` subcommand.

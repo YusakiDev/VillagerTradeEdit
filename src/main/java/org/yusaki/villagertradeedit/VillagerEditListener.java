@@ -50,6 +50,7 @@ import java.io.IOException;
 import java.lang.reflect.Method;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.*;
 
 /**
@@ -105,6 +106,36 @@ public class VillagerEditListener implements Listener {
     private final Map<Merchant, MerchantSession> merchantSessions = new ConcurrentHashMap<>();
 
     private record MerchantSession(UUID villager, List<TradeLimit> limits, Player player) { }
+
+    // Limit menu opened from the editor's limit row; edits one trade's limit in the editor buffer
+    private static final int LIMIT_MENU_PREVIEW = 4;
+    private static final int LIMIT_MENU_USES = 11;
+    private static final int LIMIT_MENU_RESTOCK = 13;
+    private static final int LIMIT_MENU_WHO = 15;
+    private static final int LIMIT_MENU_DONE = 22;
+    private final Map<Inventory, LimitMenu> limitMenus = new HashMap<>();
+    // Limit menus closed for a chat prompt; their close must not return to the editor
+    private final Set<Inventory> suspendedLimitMenus = new HashSet<>();
+
+    private static final class LimitMenu {
+        final Villager villager;
+        final Inventory editor;
+        final int idx;
+        int uses;
+        long interval;
+        boolean global;
+
+        LimitMenu(Villager villager, Inventory editor, int idx, TradeLimit limit) {
+            this.villager = villager;
+            this.editor = editor;
+            this.idx = idx;
+            if (limit != null) {
+                uses = limit.limit();
+                interval = limit.intervalMillis();
+                global = limit.global();
+            }
+        }
+    }
 
     private final NamespacedKey STATIC_KEY;
     private final NamespacedKey PROFESSION_KEY;
@@ -849,6 +880,13 @@ public class VillagerEditListener implements Listener {
      */
     @EventHandler
     public void onInventoryClick(InventoryClickEvent event) {
+        LimitMenu limitMenu = limitMenus.get(event.getView().getTopInventory());
+        if (limitMenu != null) {
+            event.setCancelled(true);
+            handleLimitMenuClick(event.getView().getTopInventory(), limitMenu, (Player) event.getWhoClicked(), event.getRawSlot());
+            return;
+        }
+
         Inventory inv = event.getView().getTopInventory();
         if (!inventoryMap.containsKey(inv)) {
             return;
@@ -1022,41 +1060,106 @@ public class VillagerEditListener implements Listener {
         prompt.accept(event.getMessage());
     }
 
-    private void handleSetLimit(Villager villager, Player player, Inventory inv, int idx) {
-        suspendedInventories.add(inv);
-        player.closeInventory();
-        promptLimit(villager, player, inv, idx);
+    private void handleSetLimit(Villager villager, Player player, Inventory editor, int idx) {
+        List<RecipeRow> rows = ensureBuffer(villager);
+        RecipeRow row = idx < rows.size() ? rows.get(idx) : null;
+        LimitMenu menu = new LimitMenu(villager, editor, idx, row == null ? null : row.limit);
+        Inventory menuInv = Bukkit.createInventory(null, 27, Component.text("Trade limit"));
+        limitMenus.put(menuInv, menu);
+        renderLimitMenu(menuInv, menu);
+        suspendedInventories.add(editor);
+        foliaLib.getScheduler().runAtEntity(player, task -> player.openInventory(menuInv));
     }
 
-    private void promptLimit(Villager villager, Player player, Inventory inv, int idx) {
-        wrapper.sendMessage(player, "enterLimitPrompt");
+    private void renderLimitMenu(Inventory inv, LimitMenu menu) {
+        for (int i = 0; i < inv.getSize(); i++) inv.setItem(i, new ItemStack(Material.GRAY_STAINED_GLASS_PANE));
+        List<RecipeRow> rows = ensureBuffer(menu.villager);
+        ItemStack result = menu.idx < rows.size() ? rows.get(menu.idx).result : null;
+        if (result != null && result.getType() != Material.AIR) inv.setItem(LIMIT_MENU_PREVIEW, result.clone());
+
+        ItemStack uses = menuButton(Material.PAPER, "Uses", menu.uses == 0 ? "no limit" : String.valueOf(menu.uses),
+                "Click, then type a number in chat", "0 removes the limit");
+        uses.setAmount(Math.max(1, Math.min(64, menu.uses)));
+        inv.setItem(LIMIT_MENU_USES, uses);
+        inv.setItem(LIMIT_MENU_RESTOCK, menuButton(Material.CLOCK, "Restock", TradeLimit.describeInterval(menu.interval),
+                "Click, then type 30m, 1h, 2d or never", "Starts at the first purchase after a restock"));
+        inv.setItem(LIMIT_MENU_WHO, menu.global
+                ? menuButton(Material.ENDER_CHEST, "Who", "everyone shares", "One stock for all players", "Click to switch")
+                : menuButton(Material.PLAYER_HEAD, "Who", "each player", "Every player has their own uses", "Click to switch"));
+        inv.setItem(LIMIT_MENU_DONE, menuButton(Material.LIME_DYE, "Done", "", "Back to the editor"));
+    }
+
+    private ItemStack menuButton(Material material, String label, String value, String... lore) {
+        ItemStack item = new ItemStack(material);
+        ItemMeta meta = item.getItemMeta();
+        meta.displayName(value.isEmpty() ? Component.text(label, NamedTextColor.GOLD) : styledLabel(label, value));
+        List<Component> lines = new ArrayList<>();
+        for (String line : lore) lines.add(Component.text(line, NamedTextColor.GRAY));
+        meta.lore(lines);
+        item.setItemMeta(meta);
+        return item;
+    }
+
+    private void handleLimitMenuClick(Inventory menuInv, LimitMenu menu, Player player, int raw) {
+        switch (raw) {
+            case LIMIT_MENU_USES -> {
+                suspendedLimitMenus.add(menuInv);
+                player.closeInventory();
+                promptValue(player, "enterUsesPrompt", TradeLimit::parseUses,
+                        uses -> reopenLimitMenu(player, menuInv, m -> m.uses = uses),
+                        () -> reopenLimitMenu(player, menuInv, m -> { }));
+            }
+            case LIMIT_MENU_RESTOCK -> {
+                suspendedLimitMenus.add(menuInv);
+                player.closeInventory();
+                promptValue(player, "enterRestockPrompt", TradeLimit::parseInterval,
+                        interval -> reopenLimitMenu(player, menuInv, m -> m.interval = interval),
+                        () -> reopenLimitMenu(player, menuInv, m -> { }));
+            }
+            case LIMIT_MENU_WHO -> {
+                menu.global = !menu.global;
+                applyLimit(menu);
+                renderLimitMenu(menuInv, menu);
+            }
+            case LIMIT_MENU_DONE -> player.closeInventory();
+            default -> { }
+        }
+    }
+
+    private void reopenLimitMenu(Player player, Inventory menuInv, Consumer<LimitMenu> change) {
+        foliaLib.getScheduler().runAtEntity(player, task -> {
+            LimitMenu menu = limitMenus.get(menuInv);
+            if (menu == null) return;
+            change.accept(menu);
+            applyLimit(menu);
+            renderLimitMenu(menuInv, menu);
+            player.openInventory(menuInv);
+        });
+    }
+
+    private void applyLimit(LimitMenu menu) {
+        List<RecipeRow> rows = ensureBuffer(menu.villager);
+        while (rows.size() <= menu.idx) rows.add(new RecipeRow(null, null, null));
+        rows.get(menu.idx).limit = menu.uses > 0 ? new TradeLimit(menu.uses, menu.interval, menu.global) : null;
+    }
+
+    /** Asks for one value in chat, asking again on bad input; {@code cancel} runs {@code onCancel}. */
+    private <T> void promptValue(Player player, String promptKey, Function<String, T> parse, Consumer<T> onValue, Runnable onCancel) {
+        wrapper.sendMessage(player, promptKey);
         pendingChatPrompts.put(player.getUniqueId(), input -> {
-            boolean cancelled = input.trim().equalsIgnoreCase("cancel");
-            TradeLimit limit;
-            try {
-                limit = cancelled ? null : TradeLimit.parse(input);
-            } catch (IllegalArgumentException e) {
-                wrapper.sendMessage(player, "invalidLimit", "0", e.getMessage());
-                promptLimit(villager, player, inv, idx);
+            if (input.trim().equalsIgnoreCase("cancel")) {
+                onCancel.run();
                 return;
             }
-            foliaLib.getScheduler().runAtEntity(player, task -> {
-                if (cancelled) {
-                    wrapper.sendMessage(player, "limitCancelled");
-                } else {
-                    List<RecipeRow> rows = ensureBuffer(villager);
-                    while (rows.size() <= idx) rows.add(new RecipeRow(null, null, null));
-                    rows.get(idx).limit = limit;
-                    if (limit == null) {
-                        wrapper.sendMessage(player, "limitCleared");
-                    } else {
-                        wrapper.sendMessage(player, "limitSet", "0", limit.describe());
-                    }
-                }
-                inventoryMap.put(inv, villager);
-                renderPage(villager, inv, pageMap.getOrDefault(inv, 0));
-                player.openInventory(inv);
-            });
+            T value;
+            try {
+                value = parse.apply(input);
+            } catch (IllegalArgumentException e) {
+                wrapper.sendMessage(player, "invalidInput", "0", e.getMessage());
+                promptValue(player, promptKey, parse, onValue, onCancel);
+                return;
+            }
+            onValue.accept(value);
         });
     }
 
@@ -1587,6 +1690,17 @@ public class VillagerEditListener implements Listener {
     @EventHandler
     public void onInventoryClose(InventoryCloseEvent event) {
         Inventory inv = event.getInventory();
+        LimitMenu limitMenu = limitMenus.get(inv);
+        if (limitMenu != null) {
+            if (suspendedLimitMenus.remove(inv)) return;
+            limitMenus.remove(inv);
+            Player player = (Player) event.getPlayer();
+            foliaLib.getScheduler().runAtEntity(player, task -> {
+                renderPage(limitMenu.villager, limitMenu.editor, pageMap.getOrDefault(limitMenu.editor, 0));
+                player.openInventory(limitMenu.editor);
+            });
+            return;
+        }
         if (inventoryMap.containsKey(inv)) {
             Villager villager = inventoryMap.get(inv);
             Player player = (Player) event.getPlayer();

@@ -16,39 +16,37 @@ public record TradeLimit(int limit, long intervalMillis, boolean global) {
     private static final long[] UNIT_MILLIS = {86_400_000L, 3_600_000L, 60_000L, 1_000L};
     private static final String UNITS = "dhms";
 
-    /** Parses editor input such as {@code 5 1h local}; returns null for {@code off}. */
-    public static TradeLimit parse(String input) {
-        String[] tokens = input.trim().toLowerCase(Locale.ROOT).split("\\s+");
-        if (tokens.length == 1 && tokens[0].equals("off")) return null;
-
-        int limit;
+    /** Uses typed in the limit menu; 0 clears the limit. */
+    public static int parseUses(String input) {
+        String s = input.trim();
+        int uses;
         try {
-            limit = Integer.parseInt(tokens[0]);
+            uses = Integer.parseInt(s);
         } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("limit must be a number: " + tokens[0]);
+            throw new IllegalArgumentException("'" + s + "' isn't a whole number");
         }
-        if (limit < 1) throw new IllegalArgumentException("limit must be at least 1");
+        if (uses < 0) throw new IllegalArgumentException("Uses can't be negative");
+        return uses;
+    }
 
-        Long interval = null;
-        Boolean global = null;
-        for (int i = 1; i < tokens.length; i++) {
-            String token = tokens[i];
-            Matcher m = DURATION.matcher(token);
-            if (m.matches() && interval == null) {
-                interval = Long.parseLong(m.group(1)) * UNIT_MILLIS[UNITS.indexOf(m.group(2))];
-                if (interval < 1_000L) throw new IllegalArgumentException("interval must be at least 1s");
-            } else if ((token.equals("local") || token.equals("global")) && global == null) {
-                global = token.equals("global");
-            } else {
-                throw new IllegalArgumentException("unexpected: " + token);
-            }
-        }
-        return new TradeLimit(limit, interval == null ? 0L : interval, global != null && global);
+    /** Restock interval typed in the limit menu, such as {@code 30m} or {@code 2d}; 0 for {@code never}. */
+    public static long parseInterval(String input) {
+        String s = input.trim().toLowerCase(Locale.ROOT);
+        if (s.equals("never")) return 0L;
+        Matcher m = DURATION.matcher(s);
+        if (!m.matches()) throw new IllegalArgumentException("Use a number followed by s, m, h or d, like 30m");
+        long interval = Long.parseLong(m.group(1)) * UNIT_MILLIS[UNITS.indexOf(m.group(2))];
+        if (interval < 1_000L) throw new IllegalArgumentException("Restock must be at least 1s");
+        return interval;
     }
 
     public String describe() {
         String per = intervalMillis == 0 ? " total" : " per " + formatDuration(intervalMillis);
-        return limit + per + ", " + (global ? "global" : "local");
+        return limit + per + ", " + (global ? "everyone shares" : "each player");
+    }
+
+    public static String describeInterval(long millis) {
+        return millis == 0 ? "never" : "every " + formatDuration(millis);
     }
 
     private static String formatDuration(long millis) {
