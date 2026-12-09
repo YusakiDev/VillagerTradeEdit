@@ -63,6 +63,13 @@
         </repository>
     </repositories>
 
+    <pluginRepositories>
+        <pluginRepository>
+            <id>bytecode.space</id>
+            <url>https://repo.bytecode.space/repository/maven-public/</url>
+        </pluginRepository>
+    </pluginRepositories>
+
     <dependencies>
 
         <dependency>
@@ -70,6 +77,20 @@
             <artifactId>paper-api</artifactId>
             <version>26.2.build.100-stable</version>
             <scope>provided</scope>
+        </dependency>
+        <!-- Paper's internals with Mojang names; created by `mvn paper-nms:init` -->
+        <dependency>
+            <groupId>ca.bkaw</groupId>
+            <artifactId>paper-nms</artifactId>
+            <version>26.2.build.100-stable</version>
+            <scope>provided</scope>
+            <exclusions>
+                <!-- json-simple drags in JUnit 4, which makes Surefire skip the JUnit 5 tests -->
+                <exclusion>
+                    <groupId>junit</groupId>
+                    <artifactId>junit</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
         <dependency>
             <groupId>org.yusaki</groupId>
@@ -109,6 +130,11 @@
                 <!-- Change version to the latest one from
                      https://mvnrepository.com/artifact/org.apache.maven.plugins/maven-jar-plugin -->
                 <version>3.3.0</version>
+            </plugin>
+            <plugin>
+                <groupId>ca.bkaw</groupId>
+                <artifactId>paper-nms-maven-plugin</artifactId>
+                <version>1.5</version>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

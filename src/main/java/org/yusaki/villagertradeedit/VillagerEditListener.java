@@ -1308,7 +1308,7 @@ public class VillagerEditListener implements Listener {
             results.put(i, limitedCopy(session.base().get(i), limit, used,
                     tradeStock.restockAt(session.villager(), i, viewer.getUniqueId(), limit)).getResult());
         }
-        if (offerRefresher.refresh(viewer, merchant, results)) return true;
+        if (offerRefresher.refresh(viewer, merchant, open, results)) return true;
         if (reopenFallback) reopenMerchant(merchant, session, () -> indexes.forEach(i -> refreshOffer(merchant, session, i)));
         return false;
     }

@@ -32,8 +32,9 @@ For 1.21.x servers, use VillagerTradeEdit 1.4.10 instead (see the `mc-1.21` bran
 
 ## Building from Source
 1. Obtain `YskLib-1.9.0.jar` locally and update the `systemPath` in `pom.xml` if your path differs from the default.
-2. Run `mvn clean package` to produce a shaded jar in `target/`.
-3. Copy the generated jar to your server's `plugins/` directory.
+2. Run `mvn paper-nms:init` once; it builds the Paper internals dependency into your local Maven repository.
+3. Run `mvn clean package` to produce a shaded jar in `target/`.
+4. Copy the generated jar to your server's `plugins/` directory.
 
 ## Commands and Interactions
 - `/vte` – Shows plugin information and usage hints.
