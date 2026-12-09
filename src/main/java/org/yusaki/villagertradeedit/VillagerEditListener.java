@@ -55,6 +55,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.*;
 
 /**
@@ -112,7 +113,8 @@ public class VillagerEditListener implements Listener {
     // restockTimers: pending restock refresh per trade index, cancelled when the window really closes
     // base: the villager's own recipes when the window opened, so a limited copy can be rebuilt with fresh stock text
     private record MerchantSession(UUID villager, List<TradeLimit> limits, List<MerchantRecipe> base, Player player,
-                                   Map<Integer, WrappedTask> restockTimers) { }
+                                   Map<Integer, WrappedTask> restockTimers, Map<Integer, String> shownCountdowns,
+                                   AtomicReference<WrappedTask> countdown) { }
     // Merchants being reopened by the plugin; their close must keep the session and its timers
     private final Set<Merchant> reopeningMerchants = ConcurrentHashMap.newKeySet();
     // Windows with a post-purchase refresh already queued for the next tick
@@ -782,14 +784,21 @@ public class VillagerEditListener implements Listener {
             Component name = villager.customName();
             Merchant merchant = name != null ? Bukkit.createMerchant(name) : Bukkit.createMerchant();
             merchant.setRecipes(recipes);
-            if (limits.stream().anyMatch(Objects::nonNull)) {
-                MerchantSession session = new MerchantSession(villager.getUniqueId(), limits, villagerRecipes, player, new ConcurrentHashMap<>());
+            MerchantSession session = limits.stream().anyMatch(Objects::nonNull)
+                    ? new MerchantSession(villager.getUniqueId(), limits, villagerRecipes, player,
+                            new ConcurrentHashMap<>(), new ConcurrentHashMap<>(), new AtomicReference<>())
+                    : null;
+            if (session != null) {
                 merchantSessions.put(merchant, session);
                 for (int i : soldOut) scheduleRestockRefresh(merchant, session, i);
             }
 
             foliaLib.getScheduler().runAtEntity(player, ptask -> {
                 player.openMerchant(merchant, true);
+                if (session != null && limits.stream().anyMatch(l -> l != null && l.intervalMillis() > 0)) {
+                    session.countdown().set(foliaLib.getScheduler().runAtEntityTimer(player,
+                            () -> tickCountdowns(merchant, session), 20, 20));
+                }
             });
         });
     }
@@ -1253,20 +1262,43 @@ public class VillagerEditListener implements Listener {
             for (int i = 0; i < session.limits().size(); i++) {
                 if (session.limits().get(i) != null) limited.add(i);
             }
-            updateWindow(merchant, session, limited);
+            updateWindow(merchant, session, limited, true);
             stripDisplayLore(player);
         });
     }
 
     /**
-     * Shows the current stock of {@code indexes} in a player's open trade window, in place when the server
-     * allows it, otherwise by reopening. Must run on the viewer's thread; does nothing once the window is closed.
+     * Moves the restock countdowns on in an open trade window, pushing only trades whose text changed.
+     * Never reopens: if the window can't be updated in place, the countdowns stay frozen.
      */
-    private void updateWindow(Merchant merchant, MerchantSession session, List<Integer> indexes) {
+    private void tickCountdowns(Merchant merchant, MerchantSession session) {
+        Player viewer = session.player();
+        UUID id = viewer.getUniqueId();
+        long now = System.currentTimeMillis();
+        List<Integer> changed = new ArrayList<>();
+        for (int i = 0; i < session.limits().size(); i++) {
+            TradeLimit limit = session.limits().get(i);
+            if (limit == null || limit.intervalMillis() <= 0) continue;
+            long restockAt = tradeStock.restockAt(session.villager(), i, id, limit);
+            String shown = tradeStock.used(session.villager(), i, id, limit) + "|"
+                    + (restockAt == 0 ? "" : TradeLimit.formatCountdown(restockAt - now));
+            if (!shown.equals(session.shownCountdowns().put(i, shown))) changed.add(i);
+        }
+        if (!changed.isEmpty() && !updateWindow(merchant, session, changed, false)) {
+            session.countdown().get().cancel();
+        }
+    }
+
+    /**
+     * Shows the current stock of {@code indexes} in a player's open trade window, in place when the server
+     * allows it, otherwise by reopening if {@code reopenFallback}. Returns whether it updated in place.
+     * Must run on the viewer's thread; does nothing once the window is closed.
+     */
+    private boolean updateWindow(Merchant merchant, MerchantSession session, List<Integer> indexes, boolean reopenFallback) {
         Player viewer = session.player();
         if (!(viewer.getOpenInventory().getTopInventory() instanceof MerchantInventory open)
                 || open.getMerchant() != merchant) {
-            return;
+            return false;
         }
         Map<Integer, ItemStack> results = new HashMap<>();
         for (int i : indexes) {
@@ -1276,8 +1308,9 @@ public class VillagerEditListener implements Listener {
             results.put(i, limitedCopy(session.base().get(i), limit, used,
                     tradeStock.restockAt(session.villager(), i, viewer.getUniqueId(), limit)).getResult());
         }
-        if (offerRefresher.refresh(viewer, merchant, results)) return;
-        reopenMerchant(merchant, session, () -> indexes.forEach(i -> refreshOffer(merchant, session, i)));
+        if (offerRefresher.refresh(viewer, merchant, results)) return true;
+        if (reopenFallback) reopenMerchant(merchant, session, () -> indexes.forEach(i -> refreshOffer(merchant, session, i)));
+        return false;
     }
 
     /**
@@ -1382,7 +1415,7 @@ public class VillagerEditListener implements Listener {
             MerchantSession session = entry.getValue();
             if (merchant == buyerMerchant || !session.villager().equals(villager)) continue;
             foliaLib.getScheduler().runAtEntity(session.player(), task -> {
-                updateWindow(merchant, session, List.of(index));
+                updateWindow(merchant, session, List.of(index), true);
                 scheduleRestockRefresh(merchant, session, index);
             });
         }
@@ -1404,7 +1437,7 @@ public class VillagerEditListener implements Listener {
                 scheduleRestockRefresh(merchant, session, index);
                 return;
             }
-            updateWindow(merchant, session, List.of(index));
+            updateWindow(merchant, session, List.of(index), true);
         }, delay, TimeUnit.MILLISECONDS);
         session.restockTimers().put(index, timer);
     }
@@ -1988,6 +2021,8 @@ public class VillagerEditListener implements Listener {
                 MerchantSession closed = merchantSessions.remove(merchantInv.getMerchant());
                 if (closed != null) {
                     closed.restockTimers().values().forEach(WrappedTask::cancel);
+                    WrappedTask countdown = closed.countdown().get();
+                    if (countdown != null) countdown.cancel();
                     foliaLib.getScheduler().runAtEntity(player, task -> stripDisplayLore(player));
                 }
             }
