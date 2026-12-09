@@ -53,7 +53,7 @@ final class VTEPlaceholders extends PlaceholderExpansion {
         } catch (NumberFormatException e) {
             return null;
         }
-        if (!plugin.getConfig().getBoolean("advanced-mode", false)) return "";
+        if (!plugin.isAdvancedMode()) return "";
 
         VillagerEntry villager = plugin.getVillagerRegistry().getById(id);
         if (villager == null) return "";
