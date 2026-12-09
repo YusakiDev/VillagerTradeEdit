@@ -31,7 +31,8 @@ final class OfferRefresher {
     boolean refresh(Player player, Merchant merchant, MerchantInventory open, Map<Integer, ItemStack> shown) {
         if (broken) return false;
         try {
-            ((CraftInventoryMerchant) open).getInventory().updateSellItem();
+            var tradeInventory = ((CraftInventoryMerchant) open).getInventory();
+            tradeInventory.updateSellItem();
             MerchantOffers offers = ((CraftMerchant) merchant).getMerchant().getOffers();
             MerchantOffers display = new MerchantOffers();
             for (int i = 0; i < offers.size(); i++) {
@@ -45,6 +46,9 @@ final class OfferRefresher {
             handle.sendMerchantOffers(menu.containerId, display,
                     menu.getTraderLevel(), menu.getTraderXp(), menu.showProgressBar(), menu.canRestock());
             menu.broadcastChanges();
+            // The client recalculates the result on a slot update, not when it receives new offers.
+            menu.forceSlot(tradeInventory, 2);
+            menu.broadcastCarriedItem();
             return true;
         } catch (LinkageError e) {
             broken = true;
