@@ -152,6 +152,8 @@ public class VillagerEditListener implements Listener {
     private final NamespacedKey FORCE_SPAWN_KEY;
     private final org.bukkit.NamespacedKey VTE_ID_KEY;
     private final NamespacedKey LIMITS_KEY;
+    // Mirror of each villager's limits so placeholders, which run on any thread, never touch the entity
+    private final Map<UUID, List<TradeLimit>> limitCache = new ConcurrentHashMap<>();
     private final VillagerRegistry registry;
     private final TradeStock tradeStock;
     FoliaLib foliaLib;
@@ -398,6 +400,7 @@ public class VillagerEditListener implements Listener {
 
             if (dataContainer.has(STATIC_KEY, PersistentDataType.STRING)) {
                 ensureRegistryEntry(villager);
+                readLimits(villager); // fills the limit cache placeholders read
             }
         });
     }
@@ -575,7 +578,22 @@ public class VillagerEditListener implements Listener {
     }
 
     private List<TradeLimit> readLimits(Villager villager) {
-        return TradeLimit.decode(villager.getPersistentDataContainer().get(LIMITS_KEY, PersistentDataType.STRING));
+        List<TradeLimit> limits = TradeLimit.decode(villager.getPersistentDataContainer().get(LIMITS_KEY, PersistentDataType.STRING));
+        cacheLimits(villager.getUniqueId(), limits);
+        return limits;
+    }
+
+    private void cacheLimits(UUID villager, List<TradeLimit> limits) {
+        if (limits.isEmpty()) {
+            limitCache.remove(villager);
+        } else {
+            limitCache.put(villager, Collections.unmodifiableList(new ArrayList<>(limits)));
+        }
+    }
+
+    /** A villager's trade limits as last read or saved; empty until it has loaded since startup. */
+    public List<TradeLimit> cachedLimits(UUID villager) {
+        return limitCache.getOrDefault(villager, List.of());
     }
 
     private ItemStack cloneOrAir(ItemStack stack) {
@@ -1276,6 +1294,7 @@ public class VillagerEditListener implements Listener {
         pageMap.remove(inv);
         editBuffer.remove(villager);
         tradeStock.clearVillager(villager.getUniqueId());
+        limitCache.remove(villager.getUniqueId());
         pendingProfessionMap.remove(villager);
         permissionMap.remove(villager.getUniqueId());
         staticMap.remove(villager.getUniqueId());
@@ -1806,6 +1825,7 @@ public class VillagerEditListener implements Listener {
                     } else {
                         villager.getPersistentDataContainer().set(LIMITS_KEY, PersistentDataType.STRING, TradeLimit.encode(newLimits));
                     }
+                    cacheLimits(villager.getUniqueId(), newLimits);
                     villager.setRecipes(newRecipes);
                     storeVillagerData(villager);
                     // Silent save; no chat spam

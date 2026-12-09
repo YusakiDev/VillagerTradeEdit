@@ -7,6 +7,8 @@ description: Lets you edit villager trades.
 folia-supported: true
 depend:
   - YskLib
+softdepend:
+  - PlaceholderAPI
 
 commands:
   vte:

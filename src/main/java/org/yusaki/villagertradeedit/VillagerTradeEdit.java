@@ -47,6 +47,9 @@ public final class VillagerTradeEdit extends JavaPlugin {
         getLogger().info("VillagerTradeEdit enabled!");
         villagerEditListener = new VillagerEditListener();
         getServer().getPluginManager().registerEvents(villagerEditListener, this);
+        if (getServer().getPluginManager().isPluginEnabled("PlaceholderAPI")) {
+            new VTEPlaceholders(this, villagerEditListener).register();
+        }
         VTECommandExecutor vteCommandExecutor = new VTECommandExecutor(this, villagerEditListener);
         getServer().getPluginManager().registerEvents(new SelectionListener(vteCommandExecutor.getSelections()), this);
         this.getCommand("vte").setExecutor(vteCommandExecutor);
