@@ -1346,23 +1346,31 @@ public class VillagerEditListener implements Listener {
         return result;
     }
 
-    private static List<Component> stockLore(TradeLimit limit, int used, long restockAt) {
+    /** The stock lines from the {@code stock*} messages; a message left empty adds no line. */
+    private List<Component> stockLore(TradeLimit limit, int used, long restockAt) {
         int left = limit.limit() - used;
-        List<Component> lines = new ArrayList<>();
-        lines.add(left > 0
-                ? Component.text(left + " of " + limit.limit() + " left", NamedTextColor.YELLOW)
-                : Component.text("Sold out", NamedTextColor.RED));
-        String restock;
+        Map<String, String> placeholders = new HashMap<>();
+        placeholders.put("left", String.valueOf(left));
+        placeholders.put("max", String.valueOf(limit.limit()));
+        List<String> keys = new ArrayList<>();
+        keys.add(left > 0 ? "stockLeft" : "stockSoldOut");
         if (limit.intervalMillis() == 0) {
-            restock = "Doesn't restock";
+            keys.add("stockNoRestock");
         } else if (restockAt == 0) {
-            restock = "Restocks " + TradeLimit.formatCountdown(limit.intervalMillis()) + " after the first buy";
+            placeholders.put("time", TradeLimit.formatCountdown(limit.intervalMillis()));
+            keys.add("stockRestocksAfterFirstBuy");
         } else {
-            restock = "Restocks in " + TradeLimit.formatCountdown(restockAt - System.currentTimeMillis());
+            placeholders.put("time", TradeLimit.formatCountdown(restockAt - System.currentTimeMillis()));
+            keys.add("stockRestocksIn");
         }
-        lines.add(Component.text(restock, NamedTextColor.GRAY));
-        if (limit.global()) lines.add(Component.text("Shared by all players", NamedTextColor.DARK_GRAY));
-        lines.replaceAll(line -> line.decoration(TextDecoration.ITALIC, false));
+        if (limit.global()) keys.add("stockShared");
+        List<Component> lines = new ArrayList<>();
+        for (String key : keys) {
+            // YskLib returns the message with & codes already turned into § codes
+            String text = wrapper.getMessage(key, placeholders);
+            if (text.isBlank()) continue;
+            lines.add(LegacyComponentSerializer.legacySection().deserialize(text).decoration(TextDecoration.ITALIC, false));
+        }
         return lines;
     }
 

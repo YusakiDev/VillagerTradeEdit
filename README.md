@@ -43,7 +43,7 @@ For 1.21.x servers, use VillagerTradeEdit 1.4.10 instead (see the `mc-1.21` bran
 - Right-click a managed villager – Opens your personal trading menu respecting any per-villager permission.
 - Shift-right-click a managed villager – Opens the trade editor GUI.
 - Advanced mode only: click the clock/dye under a trade column in the editor – Opens that trade's limit menu: **Uses** (type a number, 0 = no limit), **Restock** (type `30m`, `1h`, `2d` or `never`) and **Who** (click to switch between each player and everyone sharing one stock). Changing a villager's trades or limits resets its stock counters.
-- Advanced mode only: hover a limited trade's output to see how many uses are left and when it restocks. Bought items keep their original item text.
+- Advanced mode only: hover a limited trade's output to see how many uses are left and when it restocks. Bought items keep their original item text. The wording and colors are the `stock*` keys under `messages` in `config.yml`; leave one empty (`""`) to hide that line.
 
 ### Permissions
 - `villagertradeedit.command` – Required for any `/vte` subcommand.
