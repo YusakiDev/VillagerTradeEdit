@@ -2,6 +2,7 @@ package org.yusaki.villagertradeedit;
 
 import com.destroystokyo.paper.event.entity.EntityPathfindEvent;
 import com.tcoded.folialib.FoliaLib;
+import com.tcoded.folialib.wrapper.task.WrappedTask;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.minimessage.MiniMessage;
@@ -106,8 +107,10 @@ public class VillagerEditListener implements Listener {
     // Open per-player merchants that carry limited trades; Paper hands back the same Merchant instance
     private final Map<Merchant, MerchantSession> merchantSessions = new ConcurrentHashMap<>();
 
-    // restockTimers: trade indexes with a pending restock refresh, so one window never gets two
-    private record MerchantSession(UUID villager, List<TradeLimit> limits, Player player, Set<Integer> restockTimers) { }
+    // restockTimers: pending restock refresh per trade index, cancelled when the window really closes
+    private record MerchantSession(UUID villager, List<TradeLimit> limits, Player player, Map<Integer, WrappedTask> restockTimers) { }
+    // Merchants being reopened by the plugin; their close must keep the session and its timers
+    private final Set<Merchant> reopeningMerchants = ConcurrentHashMap.newKeySet();
 
     // Limit menu opened from the editor's limit row; edits one trade's limit in the editor buffer
     private static final int LIMIT_MENU_PREVIEW = 4;
@@ -751,7 +754,7 @@ public class VillagerEditListener implements Listener {
             Merchant merchant = name != null ? Bukkit.createMerchant(name) : Bukkit.createMerchant();
             merchant.setRecipes(recipes);
             if (limits.stream().anyMatch(Objects::nonNull)) {
-                MerchantSession session = new MerchantSession(villager.getUniqueId(), limits, player, ConcurrentHashMap.newKeySet());
+                MerchantSession session = new MerchantSession(villager.getUniqueId(), limits, player, new ConcurrentHashMap<>());
                 merchantSessions.put(merchant, session);
                 for (int i : soldOut) scheduleRestockRefresh(merchant, session, i);
             }
@@ -1197,7 +1200,11 @@ public class VillagerEditListener implements Listener {
             scheduleRestockRefresh(event.getMerchant(), session, index);
             return;
         }
-        if (tradeStock.used(session.villager(), index, buyer, limit) >= limit.limit()) {
+        int used = tradeStock.used(session.villager(), index, buyer, limit);
+        // Vanilla adds one use to this offer after the event; start from the stock's count so a restock
+        // that happened while the window was open isn't counted on top of the old uses
+        event.getTrade().setUses(used - 1);
+        if (used >= limit.limit()) {
             scheduleRestockRefresh(event.getMerchant(), session, index);
             if (limit.global()) refreshSoldOut(session.villager(), index, event.getMerchant());
         }
@@ -1222,9 +1229,9 @@ public class VillagerEditListener implements Listener {
         TradeLimit limit = session.limits().get(index);
         Player viewer = session.player();
         long restockAt = tradeStock.restockAt(session.villager(), index, viewer.getUniqueId(), limit);
-        if (restockAt == 0 || !session.restockTimers().add(index)) return;
+        if (restockAt == 0 || session.restockTimers().containsKey(index)) return;
         long delay = Math.max(0, restockAt - System.currentTimeMillis()) + 50;
-        foliaLib.getScheduler().runAtEntityLater(viewer, () -> {
+        WrappedTask timer = foliaLib.getScheduler().runAtEntityLater(viewer, () -> {
             session.restockTimers().remove(index);
             if (merchantSessions.get(merchant) != session) return; // window closed
             int used = tradeStock.used(session.villager(), index, viewer.getUniqueId(), limit);
@@ -1235,6 +1242,7 @@ public class VillagerEditListener implements Listener {
             }
             reopenMerchant(merchant, session, () -> merchant.getRecipe(index).setUses(used));
         }, delay, TimeUnit.MILLISECONDS);
+        session.restockTimers().put(index, timer);
     }
 
     /**
@@ -1249,9 +1257,12 @@ public class VillagerEditListener implements Listener {
             return;
         }
         change.run();
-        viewer.openMerchant(merchant, true);
-        // Reopening fires a close that drops the session; restore it for the new window
-        merchantSessions.put(merchant, session);
+        reopeningMerchants.add(merchant);
+        try {
+            viewer.openMerchant(merchant, true);
+        } finally {
+            reopeningMerchants.remove(merchant);
+        }
     }
 
     private void handleDeleteVillager(Villager villager, Player player, Inventory inv) {
@@ -1807,7 +1818,10 @@ public class VillagerEditListener implements Listener {
 
         // Restore Hero of the Village if we removed it for a merchant trade
         if (event.getPlayer() instanceof Player player && event.getInventory() instanceof MerchantInventory merchantInv) {
-            merchantSessions.remove(merchantInv.getMerchant());
+            if (!reopeningMerchants.contains(merchantInv.getMerchant())) {
+                MerchantSession closed = merchantSessions.remove(merchantInv.getMerchant());
+                if (closed != null) closed.restockTimers().values().forEach(WrappedTask::cancel);
+            }
             UUID id = player.getUniqueId();
             PotionEffect prev = removedHotv.remove(id);
             if (prev != null) {
