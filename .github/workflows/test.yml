@@ -15,4 +15,4 @@ jobs:
           java-version: '25'
           cache: maven
       - run: |
-          git clone -q --depth 1 https://github.com/YusakiDev/YskLib "$RUNNER_TEMP/YskLib" && mvn -B -q -f "$RUNNER_TEMP/YskLib/pom.xml" install -DskipTests && mvn -B package
+          git clone -q --depth 1 https://github.com/YusakiDev/YskLib "$RUNNER_TEMP/YskLib" && mvn -B -q -f "$RUNNER_TEMP/YskLib/pom.xml" install -DskipTests && mvn -B -q paper-nms:init && mvn -B package

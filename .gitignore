@@ -74,3 +74,5 @@ Docs/
 .claude/
 changelog.md
 .worktrees/
+
+.paper-nms/

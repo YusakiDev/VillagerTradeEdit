@@ -24,12 +24,16 @@ public final class VillagerTradeEdit extends JavaPlugin {
     private VillagerRegistry villagerRegistry;
     private TradeStock tradeStock;
     private File tradeStockFile;
+    private VTEPlaceholders placeholders;
+    // Read by placeholders from any thread, so it can't go through getConfig() there
+    private volatile boolean advancedMode;
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
         yskLib = (YskLib) Bukkit.getPluginManager().getPlugin("YskLib");
         updateConfigSchema();
+        advancedMode = getConfig().getBoolean("advanced-mode", false);
         yskLib.loadMessages(this);
         wrapper = new YskLibWrapper(yskLib);
         foliaLib = new FoliaLib(this);
@@ -47,6 +51,10 @@ public final class VillagerTradeEdit extends JavaPlugin {
         getLogger().info("VillagerTradeEdit enabled!");
         villagerEditListener = new VillagerEditListener();
         getServer().getPluginManager().registerEvents(villagerEditListener, this);
+        if (getServer().getPluginManager().isPluginEnabled("PlaceholderAPI")) {
+            placeholders = new VTEPlaceholders(this, villagerEditListener);
+            placeholders.register();
+        }
         VTECommandExecutor vteCommandExecutor = new VTECommandExecutor(this, villagerEditListener);
         getServer().getPluginManager().registerEvents(new SelectionListener(vteCommandExecutor.getSelections()), this);
         this.getCommand("vte").setExecutor(vteCommandExecutor);
@@ -92,6 +100,8 @@ public final class VillagerTradeEdit extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        // persist() keeps an expansion past its plugin's disable unless it's unregistered
+        if (placeholders != null) placeholders.unregister();
         getLogger().info("VillagerTradeEdit disabling, saving all managed villagers...");
         saveAllManagedVillagers();
         if (villagerRegistry != null) {
@@ -168,8 +178,13 @@ public final class VillagerTradeEdit extends JavaPlugin {
         return villagerRegistry;
     }
 
+    public boolean isAdvancedMode() {
+        return advancedMode;
+    }
+
     public void reloadPluginConfig() {
         updateConfigSchema();
+        advancedMode = getConfig().getBoolean("advanced-mode", false);
         yskLib.loadMessages(this);
         applyCommandAliases();
     }

@@ -44,4 +44,14 @@ class TradeLimitTest {
         assertEquals("never", TradeLimit.describeInterval(0L));
         assertEquals("every 90m", TradeLimit.describeInterval(5_400_000L));
     }
+
+    @Test
+    void formatsCountdownWithTwoLargestUnits() {
+        assertEquals("1s", TradeLimit.formatCountdown(1L)); // rounds up so it never reads 0s before restocking
+        assertEquals("1s", TradeLimit.formatCountdown(999L));
+        assertEquals("2m", TradeLimit.formatCountdown(120_000L));
+        assertEquals("1m 1s", TradeLimit.formatCountdown(61_000L));
+        assertEquals("1h 1m", TradeLimit.formatCountdown(3_660_000L));
+        assertEquals("1d 1h", TradeLimit.formatCountdown(90_061_000L));
+    }
 }
