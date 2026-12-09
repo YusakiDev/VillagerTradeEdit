@@ -7,6 +7,10 @@ version: 4.2
 # Mute the villager "hmm" / trade ambient sounds on managed villagers
 mute-villager-sound: false
 
+# Advanced mode: per-trade limits that restock on a timer. Adds a limit row to the trade editor.
+# Turning it off hides the row and ignores limits; limits you already set are kept for when it's back on.
+advanced-mode: false
+
 settings:
   command-aliases:
     vte:

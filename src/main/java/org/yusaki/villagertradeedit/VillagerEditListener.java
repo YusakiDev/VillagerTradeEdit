@@ -59,20 +59,31 @@ import java.util.*;
 public class VillagerEditListener implements Listener {
 
     // GUI Slot Layout Constants
-    // Rows 0-2: trade columns (ingredient 1, ingredient 2, result); row 3: limit button per column
-    // Row 4: [Prev][Page][Next] [Prof][Type][Level][Name][Perm] [Del]
-    //          36    37    38     39    40    41     42    43     44
+    // Rows 0-2: trade columns (ingredient 1, ingredient 2, result); advanced mode adds a limit button row.
+    // Last row: [Prev][Page][Next] [Prof][Type][Level][Name][Perm] [Del]
+    // SLOT_* below are offsets within that last row; at(inv, slot) gives the real index.
     private static final int SLOT_LIMIT_ROW = 27;
-    private static final int SLOT_CONTROL_ROW = 36;
-    private static final int SLOT_PREV = 36;
-    private static final int SLOT_PAGE = 37;
-    private static final int SLOT_NEXT = 38;
-    private static final int SLOT_PROFESSION = 39;
-    private static final int SLOT_TYPE = 40;
-    private static final int SLOT_LEVEL = 41;
-    private static final int SLOT_NAME = 42;
-    private static final int SLOT_PERMISSION = 43;
-    private static final int SLOT_DELETE = 44;
+    private static final int SLOT_PREV = 0;
+    private static final int SLOT_PAGE = 1;
+    private static final int SLOT_NEXT = 2;
+    private static final int SLOT_PROFESSION = 3;
+    private static final int SLOT_TYPE = 4;
+    private static final int SLOT_LEVEL = 5;
+    private static final int SLOT_NAME = 6;
+    private static final int SLOT_PERMISSION = 7;
+    private static final int SLOT_DELETE = 8;
+
+    private static int at(Inventory inv, int controlSlot) {
+        return inv.getSize() - 9 + controlSlot;
+    }
+
+    private static boolean hasLimitRow(Inventory inv) {
+        return inv.getSize() == 9 * 5;
+    }
+
+    private boolean advancedMode() {
+        return plugin.getConfig().getBoolean("advanced-mode", false);
+    }
 
     private VillagerTradeEdit plugin;
     YskLibWrapper wrapper;
@@ -464,9 +475,11 @@ public class VillagerEditListener implements Listener {
             inv.setItem(col + 9, cloneOrAir(row.ingredient2));
             inv.setItem(col + 18, cloneOrAir(row.result));
         }
-        for (int col = 0; col < 9; col++) {
-            int idx = start + col;
-            inv.setItem(SLOT_LIMIT_ROW + col, limitButton(idx < rows.size() ? rows.get(idx).limit : null));
+        if (hasLimitRow(inv)) {
+            for (int col = 0; col < 9; col++) {
+                int idx = start + col;
+                inv.setItem(SLOT_LIMIT_ROW + col, limitButton(idx < rows.size() ? rows.get(idx).limit : null));
+            }
         }
 
         setupControls(inv, villager);
@@ -535,7 +548,7 @@ public class VillagerEditListener implements Listener {
     }
 
     private void setupControls(Inventory inv, Villager villager) {
-        for (int i = SLOT_CONTROL_ROW; i < inv.getSize(); i++) {
+        for (int i = at(inv, 0); i < inv.getSize(); i++) {
             inv.setItem(i, new ItemStack(Material.BLACK_STAINED_GLASS_PANE));
         }
 
@@ -546,7 +559,7 @@ public class VillagerEditListener implements Listener {
         pm.displayName(Component.text("Prev", NamedTextColor.GOLD));
         pm.lore(List.of(Component.text("Previous page", NamedTextColor.GRAY)));
         prev.setItemMeta(pm);
-        inv.setItem(SLOT_PREV, prev);
+        inv.setItem(at(inv, SLOT_PREV), prev);
 
         // Page indicator - set via updatePageIndicator()
 
@@ -556,10 +569,10 @@ public class VillagerEditListener implements Listener {
         nm.displayName(Component.text("Next", NamedTextColor.GOLD));
         nm.lore(List.of(Component.text("Next page", NamedTextColor.GRAY)));
         next.setItemMeta(nm);
-        inv.setItem(SLOT_NEXT, next);
+        inv.setItem(at(inv, SLOT_NEXT), next);
 
         // Villager properties (center)
-        inv.setItem(SLOT_PROFESSION, new ItemStack(Material.LEATHER_CHESTPLATE));
+        inv.setItem(at(inv, SLOT_PROFESSION), new ItemStack(Material.LEATHER_CHESTPLATE));
 
         foliaLib.getScheduler().runAtEntity(villager, task -> {
             // Profession
@@ -586,7 +599,7 @@ public class VillagerEditListener implements Listener {
         dm.displayName(Component.text("Delete Villager", NamedTextColor.RED));
         dm.lore(List.of(Component.text("Click to remove this villager", NamedTextColor.GRAY)));
         delete.setItemMeta(dm);
-        inv.setItem(SLOT_DELETE, delete);
+        inv.setItem(at(inv, SLOT_DELETE), delete);
     }
 
     private void updatePageIndicator(Inventory inv, int page, int totalPages) {
@@ -594,7 +607,7 @@ public class VillagerEditListener implements Listener {
         ItemMeta meta = indicator.getItemMeta();
         meta.displayName(styledLabel("Page", (page + 1) + "/" + totalPages));
         indicator.setItemMeta(meta);
-        inv.setItem(SLOT_PAGE, indicator);
+        inv.setItem(at(inv, SLOT_PAGE), indicator);
     }
 
     private int countNonEmptyRows(List<RecipeRow> rows) {
@@ -679,7 +692,7 @@ public class VillagerEditListener implements Listener {
         // A villager entity holds a single trading player; Paper's openMerchant(villager, force)
         // closes the previous trader's UI to hand it over. A detached Merchant per player avoids that.
         foliaLib.getScheduler().runAtEntity(villager, task -> {
-            List<TradeLimit> limits = readLimits(villager);
+            List<TradeLimit> limits = advancedMode() ? readLimits(villager) : List.of();
             List<MerchantRecipe> villagerRecipes = villager.getRecipes();
             List<MerchantRecipe> recipes = new ArrayList<>();
             for (int i = 0; i < villagerRecipes.size(); i++) {
@@ -728,7 +741,7 @@ public class VillagerEditListener implements Listener {
         }
         Inventory inv = getInventoryFromVillager(villager);
         if (inv == null) {
-            inv = Bukkit.createInventory(null, 9 * 5, Component.text("Villager Trade Edit"));
+            inv = Bukkit.createInventory(null, 9 * (advancedMode() ? 5 : 4), Component.text("Villager Trade Edit"));
             pageMap.put(inv, 0);
             // Initialize buffer with villager's current trades if not already done
             if (!editBuffer.containsKey(villager)) {
@@ -810,12 +823,12 @@ public class VillagerEditListener implements Listener {
     }
 
     private void updatePermissionDisplayItem(Inventory inv, String permission) {
-        if (inv == null || inv.getSize() <= SLOT_PERMISSION) {
-            wrapper.logWarn("Inventory size is invalid or does not contain permission slot.");
+        if (inv == null) {
+            wrapper.logWarn("Permission display update skipped: no inventory.");
             return;
         }
 
-        ItemStack setPermissionItem = inv.getItem(SLOT_PERMISSION);
+        ItemStack setPermissionItem = inv.getItem(at(inv, SLOT_PERMISSION));
         if (setPermissionItem == null || setPermissionItem.getType() == Material.BLACK_STAINED_GLASS_PANE) {
             setPermissionItem = new ItemStack(Material.WRITABLE_BOOK);
         }
@@ -824,7 +837,7 @@ public class VillagerEditListener implements Listener {
         setPermissionMeta.displayName(styledLabel("Permission", value));
         setPermissionMeta.lore(List.of(Component.text("Click to set required permission", NamedTextColor.GRAY)));
         setPermissionItem.setItemMeta(setPermissionMeta);
-        inv.setItem(SLOT_PERMISSION, setPermissionItem);
+        inv.setItem(at(inv, SLOT_PERMISSION), setPermissionItem);
     }
 
 
@@ -860,18 +873,19 @@ public class VillagerEditListener implements Listener {
             return; // allow vanilla placement behavior; no cancel
         }
 
-        // Limit row and control bar (27..44)
+        // Limit row and control bar
         if (raw < topSize && raw >= SLOT_LIMIT_ROW) {
             event.setCancelled(true);
         }
 
-        if (raw >= SLOT_LIMIT_ROW && raw < SLOT_CONTROL_ROW) {
+        if (hasLimitRow(inv) && raw >= SLOT_LIMIT_ROW && raw < SLOT_LIMIT_ROW + 9) {
             handleSetLimit(villager, player, inv, pageMap.getOrDefault(inv, 0) * 9 + raw - SLOT_LIMIT_ROW);
             return;
         }
+        int control = raw - at(inv, 0);
 
         // Navigation
-        if (raw == SLOT_PREV && clickedItem != null) {
+        if (control == SLOT_PREV && clickedItem != null) {
             // Prev page
             syncVisiblePageToBuffer(villager, inv);
             int page = Math.max(0, pageMap.getOrDefault(inv, 0) - 1);
@@ -880,7 +894,7 @@ public class VillagerEditListener implements Listener {
             event.setCancelled(true);
         }
         // SLOT_PAGE is page indicator (no click action)
-        if (raw == SLOT_NEXT && clickedItem != null) {
+        if (control == SLOT_NEXT && clickedItem != null) {
             // Next page
             syncVisiblePageToBuffer(villager, inv);
             int total = computeTotalPages(villager);
@@ -891,29 +905,29 @@ public class VillagerEditListener implements Listener {
         }
 
         // Villager properties
-        if (raw == SLOT_PROFESSION && clickedItem != null) {
+        if (control == SLOT_PROFESSION && clickedItem != null) {
             handleProfessionChange(villager, player, inv);
             event.setCancelled(true);
         }
-        if (raw == SLOT_TYPE && clickedItem != null) {
+        if (control == SLOT_TYPE && clickedItem != null) {
             handleTypeChange(villager, player, inv);
             event.setCancelled(true);
         }
-        if (raw == SLOT_LEVEL && clickedItem != null) {
+        if (control == SLOT_LEVEL && clickedItem != null) {
             handleLevelChange(villager, player, inv);
             event.setCancelled(true);
         }
-        if (raw == SLOT_NAME && clickedItem != null) {
+        if (control == SLOT_NAME && clickedItem != null) {
             handleSetName(villager, player, inv);
             event.setCancelled(true);
         }
-        if (raw == SLOT_PERMISSION && clickedItem != null) {
+        if (control == SLOT_PERMISSION && clickedItem != null) {
             handleSetPermission(villager, player, inv);
             event.setCancelled(true);
         }
 
         // Delete
-        if (raw == SLOT_DELETE && clickedItem != null) {
+        if (control == SLOT_DELETE && clickedItem != null) {
             handleDeleteVillager(villager, player, inv);
             event.setCancelled(true);
         }
@@ -1318,7 +1332,7 @@ public class VillagerEditListener implements Listener {
      * @param nextProfession The Profession object representing the next profession for the Villager entity.
      */
     private void updateProfessionDisplayItem(Inventory inv, Villager.Profession nextProfession) {
-        ItemStack changeProfessionItem = inv.getItem(SLOT_PROFESSION);
+        ItemStack changeProfessionItem = inv.getItem(at(inv, SLOT_PROFESSION));
         if (changeProfessionItem == null) {
             changeProfessionItem = new ItemStack(Material.LEATHER_CHESTPLATE);
         }
@@ -1326,7 +1340,7 @@ public class VillagerEditListener implements Listener {
         meta.displayName(styledLabel("Profession", toTitleCase(nextProfession.getKey().getKey())));
         meta.lore(List.of(Component.text("Click to change profession", NamedTextColor.GRAY)));
         changeProfessionItem.setItemMeta(meta);
-        inv.setItem(SLOT_PROFESSION, changeProfessionItem);
+        inv.setItem(at(inv, SLOT_PROFESSION), changeProfessionItem);
     }
 
     /**
@@ -1341,7 +1355,7 @@ public class VillagerEditListener implements Listener {
         meta.displayName(styledLabel("Type", toTitleCase(type.getKey().getKey())));
         meta.lore(List.of(Component.text("Click to change biome appearance", NamedTextColor.GRAY)));
         typeItem.setItemMeta(meta);
-        inv.setItem(SLOT_TYPE, typeItem);
+        inv.setItem(at(inv, SLOT_TYPE), typeItem);
     }
 
     /**
@@ -1356,7 +1370,7 @@ public class VillagerEditListener implements Listener {
         meta.displayName(styledLabel("Level", getLevelName(level)));
         meta.lore(List.of(Component.text("Click to change trading level", NamedTextColor.GRAY)));
         levelItem.setItemMeta(meta);
-        inv.setItem(SLOT_LEVEL, levelItem);
+        inv.setItem(at(inv, SLOT_LEVEL), levelItem);
     }
 
     /**
@@ -1410,7 +1424,7 @@ public class VillagerEditListener implements Listener {
         setNameMeta.displayName(label);
         setNameMeta.lore(List.of(Component.text("Click to set custom name", NamedTextColor.GRAY)));
         setNameItem.setItemMeta(setNameMeta);
-        inv.setItem(SLOT_NAME, setNameItem);
+        inv.setItem(at(inv, SLOT_NAME), setNameItem);
     }
 
     private String getPlainName(Villager villager) {
